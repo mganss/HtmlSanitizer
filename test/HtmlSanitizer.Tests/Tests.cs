@@ -4350,6 +4350,115 @@ zqy1QY1kkPOuMvKWvvmFIwClI2393jVVcp91eda4+J+fIYDbfJa7RY5YcNrZhTuV//9k="">
             @"<div style=""background: var(--a, url(http://www.example.com/a.png)), var(--b, url(javascript:alert(1)))"">x</div>"));
     }
 
+    // A string argument of image-set() is a URL just like url() is, so it has to be subject to
+    // the scheme allow list, the FilterUrl event and base URL resolution as well.
+    [Theory]
+    [InlineData(@"background-image: image-set(""http://evil.example.com/a.png"" 1x)")]
+    [InlineData(@"background-image: image-set('http://evil.example.com/a.png' 1x)")]
+    [InlineData(@"background-image: image-set(""https://www.example.com/a.png"" 1x, ""http://evil.example.com/a.png"" 2x)")]
+    [InlineData(@"background-image: IMAGE-SET(""http://evil.example.com/a.png"" 1x)")]
+    [InlineData(@"background-image: image\-set(""http://evil.example.com/a.png"" 1x)")]
+    [InlineData(@"background-image: image-set(""\68ttp://evil.example.com/a.png"" 1x)")]
+    [InlineData(@"list-style-image: image-set(""http://evil.example.com/a.png"" 1x)")]
+    [InlineData(@"cursor: image-set(""http://evil.example.com/a.png"" 1x), auto")]
+    [InlineData(@"background: var(--a, image-set(""http://evil.example.com/a.png"" 1x))")]
+    [InlineData(@"background: var(--a, -webkit-image-set(""http://evil.example.com/a.png"" 1x))")]
+    [InlineData(@"background: var(--a, image(""http://evil.example.com/a.png""))")]
+    [InlineData(@"background-image: image-set(""url(x)"" 1x)")]
+    public void SanitizeStyleImageSetDisallowedUrlTest(string style)
+    {
+        var sanitizer = new HtmlSanitizer();
+        sanitizer.AllowedSchemes.Clear();
+        sanitizer.AllowedSchemes.Add("https");
+
+        var sanitized = sanitizer.Sanitize($"<div style='{style}'>x</div>");
+
+        Assert.DoesNotContain("evil", sanitized);
+        Assert.DoesNotContain("image", sanitized);
+    }
+
+    [Fact]
+    public void SanitizeStyleImageSetFilterUrlTest()
+    {
+        var sanitizer = new HtmlSanitizer();
+        var seen = new List<string>();
+        sanitizer.FilterUrl += (_, e) =>
+        {
+            seen.Add(e.OriginalUrl);
+            e.SanitizedUrl = "https://proxy.example.com/?u=" + Uri.EscapeDataString(e.OriginalUrl);
+        };
+
+        var sanitized = sanitizer.Sanitize(
+            @"<div style=""background-image: image-set(&quot;http://a.example.com/1.png&quot; 1x, url(http://a.example.com/2.png) 2x, &quot;http://a.example.com/3.png&quot; 3x)"">x</div>");
+
+        Assert.Equal(["http://a.example.com/1.png", "http://a.example.com/2.png", "http://a.example.com/3.png"], seen);
+        Assert.DoesNotContain("\"http://a.example.com", sanitized.Replace("&quot;", "\""));
+    }
+
+    [Fact]
+    public void SanitizeStyleImageSetBaseUrlTest()
+    {
+        var sanitizer = new HtmlSanitizer();
+
+        Assert.Equal(@"<div style=""background-image: image-set(&quot;https://cdn.example.com/assets/a.png&quot; 1x, url(&quot;https://cdn.example.com/assets/b.png&quot;) 2x)"">x</div>",
+            sanitizer.Sanitize(@"<div style=""background-image: image-set('a.png' 1x, url(b.png) 2x)"">x</div>", "https://cdn.example.com/assets/"));
+
+        // Allowed URLs are kept as they are.
+        var html = @"<div style=""background-image: image-set(&quot;https://www.example.com/a.png&quot; 1x)"">x</div>";
+        Assert.Equal(html, sanitizer.Sanitize(html));
+    }
+
+    [Fact]
+    public void SanitizeStyleSheetImageSetTest()
+    {
+        var sanitizer = new HtmlSanitizer();
+        sanitizer.AllowedTags.Add("style");
+        sanitizer.AllowedSchemes.Clear();
+        sanitizer.AllowedSchemes.Add("https");
+
+        Assert.Equal("<style>div { }</style>",
+            sanitizer.Sanitize("<style>div { background-image: image-set('http://evil.example.com/a.png' 1x) }</style>"));
+        Assert.Equal(@"<style>div { background-image: image-set(""https://www.example.com/a.png"" 1x) }</style>",
+            sanitizer.Sanitize("<style>div { background-image: image-set('https://www.example.com/a.png' 1x) }</style>"));
+    }
+
+    // A comment is not recognized inside a string: "/*" in one string and "*/" in another must not
+    // hide the URL in between from the checks.
+    [Fact]
+    public void SanitizeStyleCommentInStringTest()
+    {
+        var sanitizer = new HtmlSanitizer();
+        sanitizer.AllowedSchemes.Clear();
+        sanitizer.AllowedSchemes.Add("https");
+        var seen = new List<string>();
+        sanitizer.FilterUrl += (_, e) => seen.Add(e.OriginalUrl);
+
+        Assert.Equal("<div>x</div>",
+            sanitizer.Sanitize(@"<div style='background-image: url(""/*""), url(http://evil.example.com/a.png), url(""*/"")'>x</div>"));
+        Assert.Contains("http://evil.example.com/a.png", seen);
+
+        // Nor inside an unquoted url() token.
+        Assert.Equal("<div>x</div>",
+            sanitizer.Sanitize(@"<div style='background: var(--a, url(https://www.example.com/a/*)), var(--b, url(http://evil.example.com/*/))'>x</div>"));
+    }
+
+    // An escape that decodes to a quote must not end a string early when the value is checked,
+    // otherwise the URL string after it is mistaken for text between strings.
+    [Fact]
+    public void SanitizeStyleEscapedQuoteTest()
+    {
+        var sanitizer = new HtmlSanitizer();
+        var seen = new List<string>();
+        sanitizer.FilterUrl += (_, e) => seen.Add(e.OriginalUrl);
+
+        sanitizer.Sanitize(@"<div style='background: var(--a, image-set(""a\22"" 1x, ""//evil.example.com/a.png"" 2x, ""b\22"" 3x))'>x</div>");
+        Assert.Contains("//evil.example.com/a.png", seen);
+
+        seen.Clear();
+        sanitizer.Sanitize(@"<div style='background: var(--a, image-set(""a\10022"" 1x, ""//evil.example.com/b.png"" 2x, ""b\10022"" 3x))'>x</div>");
+        Assert.Contains("//evil.example.com/b.png", seen);
+    }
+
     // The FilterUrl event has to see URLs that only appear inside a var() fallback.
     [Fact]
     public void SanitizeStyleVarShorthandFilterUrlTest()

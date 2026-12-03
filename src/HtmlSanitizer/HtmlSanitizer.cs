@@ -67,9 +67,6 @@ public class HtmlSanitizer : IHtmlSanitizer
     /// </summary>
     private const int MaxSrcdocDepth = 5;
 
-    // from http://genshi.edgewall.org/
-    private static readonly Regex CssUnicodeEscapes = new(@"\\([0-9a-fA-F]{1,6})\s?|\\([^\r\n\f0-9a-fA-F'""{};:()#*])", RegexOptions.Compiled);
-    private static readonly Regex CssComments = new(@"/\*.*?\*/", RegexOptions.Compiled);
     // IE6 <http://heideri.ch/jso/#80>
     private static readonly Regex CssExpression = new(@"[eE\uFF25\uFF45][xX\uFF38\uFF58][pP\uFF30\uFF50][rR\u0280\uFF32\uFF52][eE\uFF25\uFF45][sS\uFF33\uFF53]{2}[iI\u026A\uFF29\uFF49][oO\uFF2F\uFF4F][nN\u0274\uFF2E\uFF4E]", RegexOptions.Compiled);
     // Whitespace is allowed around the parenthesis and around the quotes, as a browser tokenizing
@@ -1488,11 +1485,36 @@ public class HtmlSanitizer : IHtmlSanitizer
         // validation so constructs like url(java script:alert(1)) can't smuggle a disallowed scheme
         // past the check; the value written back is what SanitizeUrl returned, so what is validated
         // is what is emitted.
-        var urls = CssUrl.Matches(value).Cast<Match>()
-            .Select(m => (Match: m, Url: WhitespaceRegex.Replace(m.Groups[2].Value, string.Empty)))
+        //
+        // Besides url(), a URL can also be written as a plain string argument of image-set() (and
+        // its -webkit- alias) or image(); browsers load those just the same, so they go through the
+        // same checks.
+        var stringUrls = FindCssStringUrls(value);
+
+        // A string that never ends inside one of those functions can't be told apart from the
+        // rest of the value reliably.
+        if (stringUrls == null)
+            return null;
+
+        var candidates = CssUrl.Matches(value).Cast<Match>()
+            .Select(m => (m.Index, m.Length, Url: m.Groups[2].Value, Quote: m.Groups[1].Value, EndQuote: m.Groups[3].Value, IsString: false))
+            .Concat(stringUrls.Select(s => (s.Index, s.Length, s.Url, Quote: s.Quote.ToString(), EndQuote: s.Quote.ToString(), IsString: true)))
+            .OrderBy(u => u.Index)
+            .ToList();
+
+        // Something that looks like url() inside a URL string (or the other way around) means
+        // the value can't be rewritten piece by piece.
+        for (var i = 1; i < candidates.Count; i++)
+        {
+            if (candidates[i].Index < candidates[i - 1].Index + candidates[i - 1].Length)
+                return null;
+        }
+
+        var urls = candidates
+            .Select(u => (Candidate: u, Url: WhitespaceRegex.Replace(u.Url, string.Empty)))
             // An empty url() has nothing to resolve or to validate, leave it alone.
             .Where(u => u.Url.Length > 0)
-            .Select(u => (u.Match, Url: SanitizeUrl(element, u.Url, baseUrl)))
+            .Select(u => (u.Candidate, Url: SanitizeUrl(element, u.Url, baseUrl)))
             .ToList();
 
         if (urls.Count == 0)
@@ -1504,20 +1526,196 @@ public class HtmlSanitizer : IHtmlSanitizer
         var sb = new StringBuilder();
         var ix = 0;
 
-        foreach (var url in urls)
+        foreach (var (candidate, url) in urls)
         {
-            sb.Append(value, ix, url.Match.Index - ix);
-            sb.Append("url(");
-            sb.Append(url.Match.Groups[1].Value);
-            sb.Append(url.Url);
-            sb.Append(url.Match.Groups[3].Value);
-            sb.Append(')');
-            ix = url.Match.Index + url.Match.Length;
+            sb.Append(value, ix, candidate.Index - ix);
+
+            if (candidate.IsString)
+            {
+                AppendCssString(sb, url!, candidate.Quote[0]);
+            }
+            else
+            {
+                sb.Append("url(");
+                sb.Append(candidate.Quote);
+                sb.Append(url);
+                sb.Append(candidate.EndQuote);
+                sb.Append(')');
+            }
+
+            ix = candidate.Index + candidate.Length;
         }
 
         sb.Append(value, ix, value.Length - ix);
 
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// The CSS functions whose string arguments are URLs.
+    /// </summary>
+    private static readonly HashSet<string> CssStringUrlFunctions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "image-set", "-webkit-image-set", "image", "-webkit-image",
+    };
+
+    /// <summary>
+    /// Finds the strings in a decoded CSS value that browsers treat as URLs: those given directly
+    /// as arguments to one of the <see cref="CssStringUrlFunctions"/>.
+    /// </summary>
+    /// <param name="value">The decoded declaration value.</param>
+    /// <returns>Each string's position (including its quotes), its unescaped contents and its
+    /// quote character, or <c>null</c> if such a string is not terminated.</returns>
+    private static List<(int Index, int Length, string Url, char Quote)>? FindCssStringUrls(string value)
+    {
+        var result = new List<(int Index, int Length, string Url, char Quote)>();
+
+        // Fast path: none of the functions can be present without "image".
+        if (value.IndexOf("image", StringComparison.OrdinalIgnoreCase) < 0)
+            return result;
+
+        var functions = new List<string>();
+
+        for (var i = 0; i < value.Length; i++)
+        {
+            var c = value[i];
+
+            if (c == '\\')
+            {
+                i++;
+            }
+            else if (c == '"' || c == '\'')
+            {
+                var start = i;
+                var sb = new StringBuilder();
+                var terminated = false;
+
+                for (i++; i < value.Length; i++)
+                {
+                    var d = value[i];
+
+                    if (d == '\\')
+                    {
+                        i = ReadCssStringEscape(value, i, sb) - 1;
+                    }
+                    else if (d == c)
+                    {
+                        terminated = true;
+                        break;
+                    }
+                    else if (IsCssNewline(d))
+                    {
+                        break;
+                    }
+                    else
+                    {
+                        sb.Append(d);
+                    }
+                }
+
+                if (functions.Count > 0 && CssStringUrlFunctions.Contains(functions[functions.Count - 1]))
+                {
+                    if (!terminated)
+                        return null;
+
+                    result.Add((start, i - start + 1, sb.ToString(), c));
+                }
+            }
+            else if (c == '(')
+            {
+                var name = ReadCssFunctionName(value, i);
+
+                if (IsCssUrlFunctionName(name))
+                {
+                    var j = i + 1;
+
+                    while (j < value.Length && IsCssWhitespace(value[j]))
+                        j++;
+
+                    if (j < value.Length && value[j] != '"' && value[j] != '\'')
+                    {
+                        // An unquoted url() token: its contents are not tokenized.
+                        for (i = j; i < value.Length && value[i] != ')'; i++)
+                        {
+                            if (value[i] == '\\')
+                                i++;
+                        }
+
+                        continue;
+                    }
+                }
+
+                functions.Add(name);
+            }
+            else if (c == ')' && functions.Count > 0)
+            {
+                functions.RemoveAt(functions.Count - 1);
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Appends the character an escape inside a string stands for and returns the index of the
+    /// first character after the escape.
+    /// </summary>
+    private static int ReadCssStringEscape(string s, int i, StringBuilder sb)
+    {
+        var j = i + 1;
+
+        if (j >= s.Length)
+            return j;
+
+        var hexEnd = j;
+
+        while (hexEnd < s.Length && hexEnd - j < 6 && Uri.IsHexDigit(s[hexEnd]))
+            hexEnd++;
+
+        if (hexEnd > j)
+        {
+            var codePoint = int.Parse(s.Substring(j, hexEnd - j), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+
+            if (hexEnd < s.Length && IsCssWhitespace(s[hexEnd]))
+                hexEnd += s[hexEnd] == '\r' && hexEnd + 1 < s.Length && s[hexEnd + 1] == '\n' ? 2 : 1;
+
+            if (codePoint == 0 || codePoint > 0x10FFFF || (codePoint >= 0xD800 && codePoint <= 0xDFFF))
+                codePoint = 0xFFFD;
+
+            sb.Append(char.ConvertFromUtf32(codePoint));
+
+            return hexEnd;
+        }
+
+        var e = s[j];
+
+        // An escaped newline is a line continuation and stands for nothing.
+        if (IsCssNewline(e))
+            return e == '\r' && j + 1 < s.Length && s[j + 1] == '\n' ? j + 2 : j + 1;
+
+        sb.Append(e);
+
+        return j + 1;
+    }
+
+    /// <summary>
+    /// Appends <paramref name="s"/> as a CSS string delimited by <paramref name="quote"/>.
+    /// </summary>
+    private static void AppendCssString(StringBuilder sb, string s, char quote)
+    {
+        sb.Append(quote);
+
+        foreach (var c in s)
+        {
+            if (c == quote || c == '\\')
+                sb.Append('\\').Append(c);
+            else if (IsCssNewline(c))
+                sb.Append('\\').Append(((int)c).ToString("x", CultureInfo.InvariantCulture)).Append(' ');
+            else
+                sb.Append(c);
+        }
+
+        sb.Append(quote);
     }
 
     /// <summary>
@@ -1638,23 +1836,200 @@ public class HtmlSanitizer : IHtmlSanitizer
     }
 
     /// <summary>
+    /// Characters whose escapes are kept as escapes when decoding CSS: decoding them would give
+    /// them a syntactic meaning (opening or closing a string, a block, a function, a comment) that
+    /// they don't have in the source, so the decoded text would no longer tokenize like the
+    /// original does in a browser.
+    /// </summary>
+    private const string CssKeptEscapedChars = "'\"{};:()#*\\";
+
+    /// <summary>
     /// Decodes CSS Unicode escapes and removes comments.
     /// </summary>
+    /// <remarks>
+    /// The input is scanned the way a CSS tokenizer would: comments are only recognized outside
+    /// strings and unquoted <c>url()</c> tokens, and an escape that decodes to a character with
+    /// syntactic meaning (a quote, a backslash, a parenthesis, a newline, ...) is kept escaped.
+    /// Otherwise a <c>/*</c> inside one string and a <c>*/</c> inside another would hide whatever is
+    /// in between from the checks, and an escaped quote would shift where strings start and end.
+    /// </remarks>
     /// <param name="css">The CSS string.</param>
     /// <returns>The decoded CSS string.</returns>
     protected static string DecodeCss(string css)
     {
-        var r = CssUnicodeEscapes.Replace(css, m =>
+        if (css.IndexOf('\\') < 0 && css.IndexOf("/*", StringComparison.Ordinal) < 0)
+            return css;
+
+        var sb = new StringBuilder(css.Length);
+        var quote = '\0';
+        var inUrl = false;
+
+        for (var i = 0; i < css.Length;)
         {
-            if (m.Groups[1].Success)
-                return ((char)int.Parse(m.Groups[1].Value, NumberStyles.HexNumber)).ToString();
-            var t = m.Groups[2].Value;
-            return t == "\\" ? @"\\" : t;
-        });
+            var c = css[i];
 
-        r = CssComments.Replace(r, m => "");
+            if (c == '\\')
+            {
+                i = AppendCssEscape(css, i, sb);
+                continue;
+            }
 
-        return r;
+            if (quote != '\0')
+            {
+                if (c == quote || IsCssNewline(c))
+                    quote = '\0';
+            }
+            else if (inUrl)
+            {
+                if (c == ')')
+                    inUrl = false;
+            }
+            else if (c == '/' && i + 1 < css.Length && css[i + 1] == '*')
+            {
+                var end = css.IndexOf("*/", i + 2, StringComparison.Ordinal);
+
+                // An unterminated comment runs to the end of the input.
+                if (end < 0)
+                    break;
+
+                i = end + 2;
+                continue;
+            }
+            else if (c == '"' || c == '\'')
+            {
+                quote = c;
+            }
+            else if (c == '(' && IsUnquotedCssUrl(sb, css, i))
+            {
+                inUrl = true;
+            }
+
+            sb.Append(c);
+            i++;
+        }
+
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Appends the decoded form of the escape starting at <paramref name="i"/> and returns the
+    /// index of the first character after it.
+    /// </summary>
+    private static int AppendCssEscape(string css, int i, StringBuilder sb)
+    {
+        var j = i + 1;
+
+        if (j >= css.Length)
+        {
+            sb.Append('\\');
+            return j;
+        }
+
+        var hexEnd = j;
+
+        while (hexEnd < css.Length && hexEnd - j < 6 && Uri.IsHexDigit(css[hexEnd]))
+            hexEnd++;
+
+        if (hexEnd > j)
+        {
+            var codePoint = int.Parse(css.Substring(j, hexEnd - j), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+
+            // A single whitespace character (CR LF counting as one) terminates the escape.
+            if (hexEnd < css.Length && IsCssWhitespace(css[hexEnd]))
+                hexEnd += css[hexEnd] == '\r' && hexEnd + 1 < css.Length && css[hexEnd + 1] == '\n' ? 2 : 1;
+
+            if (codePoint == 0 || codePoint > 0x10FFFF || (codePoint >= 0xD800 && codePoint <= 0xDFFF))
+                codePoint = 0xFFFD;
+
+            if (codePoint > 0xFFFF)
+                sb.Append(char.ConvertFromUtf32(codePoint));
+            else
+                AppendDecodedCssChar(sb, (char)codePoint, css, hexEnd);
+
+            return hexEnd;
+        }
+
+        var e = css[j];
+
+        if (IsCssNewline(e))
+        {
+            // An escaped newline (a line continuation inside a string) is left as written.
+            sb.Append('\\').Append(e);
+            j++;
+
+            if (e == '\r' && j < css.Length && css[j] == '\n')
+                sb.Append(css[j++]);
+
+            return j;
+        }
+
+        AppendDecodedCssChar(sb, e, css, j + 1);
+
+        return j + 1;
+    }
+
+    private static void AppendDecodedCssChar(StringBuilder sb, char c, string css, int next)
+    {
+        if (CssKeptEscapedChars.IndexOf(c) >= 0)
+            sb.Append('\\').Append(c);
+        else if (IsCssNewline(c))
+            sb.Append('\\').Append(((int)c).ToString("x", CultureInfo.InvariantCulture)).Append(' ');
+        // A decoded slash right before an asterisk would read as the start of a comment.
+        else if (c == '/' && next < css.Length && css[next] == '*')
+            sb.Append(@"\/");
+        else
+            sb.Append(c);
+    }
+
+    private static bool IsCssNewline(char c) => c == '\n' || c == '\r' || c == '\f';
+
+    private static bool IsCssWhitespace(char c) => c == ' ' || c == '\t' || IsCssNewline(c);
+
+    private static bool IsCssIdentChar(char c) => c >= 0x80 || char.IsLetterOrDigit(c) || c == '-' || c == '_';
+
+    /// <summary>
+    /// Determines whether the name in front of a parenthesis (the end of <paramref name="name"/>)
+    /// is <c>url</c>, the same lookalike characters accepted as <see cref="CssUrl"/> does.
+    /// </summary>
+    private static bool IsCssUrlFunctionName(string name) =>
+        name.Length == 3
+        && (name[0] == 'u' || name[0] == 'U')
+        && (name[1] == 'r' || name[1] == 'R' || name[1] == 'ʀ')
+        && (name[2] == 'l' || name[2] == 'L' || name[2] == 'ʟ');
+
+    /// <summary>
+    /// Reads the identifier that ends right before <paramref name="end"/>.
+    /// </summary>
+    private static string ReadCssFunctionName(string s, int end)
+    {
+        var start = end;
+
+        while (start > 0 && IsCssIdentChar(s[start - 1]))
+            start--;
+
+        return s.Substring(start, end - start);
+    }
+
+    /// <summary>
+    /// Determines whether the parenthesis at <paramref name="i"/> opens an unquoted <c>url()</c>
+    /// token, whose contents are taken literally rather than tokenized.
+    /// </summary>
+    private static bool IsUnquotedCssUrl(StringBuilder decoded, string css, int i)
+    {
+        var n = decoded.Length;
+
+        if (n < 3 || (n > 3 && IsCssIdentChar(decoded[n - 4])))
+            return false;
+
+        if (!IsCssUrlFunctionName(decoded.ToString(n - 3, 3)))
+            return false;
+
+        var j = i + 1;
+
+        while (j < css.Length && IsCssWhitespace(css[j]))
+            j++;
+
+        return j < css.Length && css[j] != '"' && css[j] != '\'';
     }
 
     private static readonly Regex SchemeRegex = new(@"^([^\/#]*?)(?:\:|&#0*58|&#x0*3a)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
