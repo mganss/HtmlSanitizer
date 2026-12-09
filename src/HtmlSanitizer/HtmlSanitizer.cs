@@ -1489,7 +1489,12 @@ public class HtmlSanitizer : IHtmlSanitizer
         // Besides url(), a URL can also be written as a plain string argument of image-set() (and
         // its -webkit- alias) or image(); browsers load those just the same, so they go through the
         // same checks.
-        var stringUrls = FindCssStringUrls(value);
+        //
+        // A string can also reach one of those functions through a substitution function such as
+        // var(): as its fallback, written inside it, or, where custom properties are allowed, as the
+        // value of a custom property it references. A fallback is checked like a direct argument; a
+        // reference can't be checked here, so the declaration is refused.
+        var stringUrls = FindCssStringUrls(value, refuseReferences: AllowCssCustomProperties);
 
         // A string that never ends inside one of those functions can't be told apart from the
         // rest of the value reliably.
@@ -1556,22 +1561,65 @@ public class HtmlSanitizer : IHtmlSanitizer
     /// </summary>
     private static readonly HashSet<string> CssStringUrlFunctions = new(StringComparer.OrdinalIgnoreCase)
     {
-        "image-set", "-webkit-image-set", "image", "-webkit-image",
+        "image-set", "-webkit-image-set", "image", "-webkit-image", "src",
     };
 
     /// <summary>
-    /// Finds the strings in a decoded CSS value that browsers treat as URLs: those given directly
-    /// as arguments to one of the <see cref="CssStringUrlFunctions"/>.
+    /// The CSS functions that are replaced by another value (possibly one of their own arguments)
+    /// before the function they are written in sees its arguments. Functions whose name starts
+    /// with <c>--</c> (custom functions) are treated the same way.
+    /// </summary>
+    private static readonly HashSet<string> CssSubstitutionFunctions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "var", "env", "inherit", "if", "attr",
+    };
+
+    /// <summary>
+    /// The substitution functions that stand for the value of a custom property.
+    /// </summary>
+    private static readonly HashSet<string> CssReferenceFunctions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "var", "inherit",
+    };
+
+    private static bool IsCssSubstitutionFunction(string name) =>
+        CssSubstitutionFunctions.Contains(name) || name.StartsWith("--", StringComparison.Ordinal);
+
+    /// <summary>
+    /// Determines whether a string written at this point ends up an argument of one of the
+    /// <see cref="CssStringUrlFunctions"/>, i.e. whether the innermost open function that is not a
+    /// substitution function is one of them.
+    /// </summary>
+    private static bool IsInCssStringUrlFunction(List<string> functions)
+    {
+        for (var k = functions.Count - 1; k >= 0; k--)
+        {
+            if (!IsCssSubstitutionFunction(functions[k]))
+                return CssStringUrlFunctions.Contains(functions[k]);
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Finds the strings in a decoded CSS value that browsers treat as URLs: those given as
+    /// arguments to one of the <see cref="CssStringUrlFunctions"/>, directly or inside a
+    /// substitution function (e.g. as the fallback of a <c>var()</c>) written there.
     /// </summary>
     /// <param name="value">The decoded declaration value.</param>
+    /// <param name="refuseReferences">Whether a custom property reference (<c>var()</c>,
+    /// <c>inherit()</c>) or a custom function inside one of those functions makes the value
+    /// unacceptable, because what it stands for may be a URL string that was never checked as one.</param>
     /// <returns>Each string's position (including its quotes), its unescaped contents and its
-    /// quote character, or <c>null</c> if such a string is not terminated.</returns>
-    private static List<(int Index, int Length, string Url, char Quote)>? FindCssStringUrls(string value)
+    /// quote character, or <c>null</c> if such a string is not terminated or a reference is
+    /// refused.</returns>
+    private static List<(int Index, int Length, string Url, char Quote)>? FindCssStringUrls(string value, bool refuseReferences)
     {
         var result = new List<(int Index, int Length, string Url, char Quote)>();
 
-        // Fast path: none of the functions can be present without "image".
-        if (value.IndexOf("image", StringComparison.OrdinalIgnoreCase) < 0)
+        // Fast path: none of the functions can be present without "image" or "src".
+        if (value.IndexOf("image", StringComparison.OrdinalIgnoreCase) < 0
+            && value.IndexOf("src", StringComparison.OrdinalIgnoreCase) < 0)
             return result;
 
         var functions = new List<string>();
@@ -1613,7 +1661,7 @@ public class HtmlSanitizer : IHtmlSanitizer
                     }
                 }
 
-                if (functions.Count > 0 && CssStringUrlFunctions.Contains(functions[functions.Count - 1]))
+                if (IsInCssStringUrlFunction(functions))
                 {
                     if (!terminated)
                         return null;
@@ -1643,6 +1691,13 @@ public class HtmlSanitizer : IHtmlSanitizer
 
                         continue;
                     }
+                }
+
+                if (refuseReferences
+                    && (CssReferenceFunctions.Contains(name) || name.StartsWith("--", StringComparison.Ordinal))
+                    && IsInCssStringUrlFunction(functions))
+                {
+                    return null;
                 }
 
                 functions.Add(name);

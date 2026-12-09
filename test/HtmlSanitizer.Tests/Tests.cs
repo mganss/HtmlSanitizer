@@ -4365,6 +4365,19 @@ zqy1QY1kkPOuMvKWvvmFIwClI2393jVVcp91eda4+J+fIYDbfJa7RY5YcNrZhTuV//9k="">
     [InlineData(@"background: var(--a, -webkit-image-set(""http://evil.example.com/a.png"" 1x))")]
     [InlineData(@"background: var(--a, image(""http://evil.example.com/a.png""))")]
     [InlineData(@"background-image: image-set(""url(x)"" 1x)")]
+    // A string written inside a substitution function (var() fallback etc.) ends up an argument
+    // of the enclosing image-set() once the browser has substituted it.
+    [InlineData(@"background-image: image-set(var(--a, ""http://evil.example.com/a.png"") 1x)")]
+    [InlineData(@"background-image: image-set(var(--a, ""http://evil.example.com/a.png"" 1x))")]
+    [InlineData(@"background-image: image-set(VAR(--a, ""http://evil.example.com/a.png"") 1x)")]
+    [InlineData(@"background-image: -webkit-image-set(var(--a, ""http://evil.example.com/a.png"") 1x)")]
+    [InlineData(@"background-image: image-set(var(--a, var(--b, ""http://evil.example.com/a.png"")) 1x)")]
+    [InlineData(@"background: image-set(var(--a, ""http://evil.example.com/a.png"") 1x)")]
+    [InlineData(@"cursor: image-set(var(--a, ""http://evil.example.com/a.png"") 1x), auto")]
+    [InlineData(@"list-style-image: image-set(var(--a, ""http://evil.example.com/a.png"") 1x)")]
+    [InlineData(@"background-image: image-set(inherit(--q, ""http://evil.example.com/a.png"") var(--a, 1x))")]
+    [InlineData(@"background-image: image-set(--f(""http://evil.example.com/a.png"") var(--a, 1x))")]
+    [InlineData(@"background-image: src(var(--a, ""http://evil.example.com/a.png""))")]
     public void SanitizeStyleImageSetDisallowedUrlTest(string style)
     {
         var sanitizer = new HtmlSanitizer();
@@ -4375,6 +4388,52 @@ zqy1QY1kkPOuMvKWvvmFIwClI2393jVVcp91eda4+J+fIYDbfJa7RY5YcNrZhTuV//9k="">
 
         Assert.DoesNotContain("evil", sanitized);
         Assert.DoesNotContain("image", sanitized);
+    }
+
+    // With custom properties allowed, a reference inside image-set() can stand for a URL string
+    // that was never seen as one where the custom property is declared.
+    [Theory]
+    [InlineData(@"--a: ""http://evil.example.com/a.png""; background-image: image-set(var(--a) 1x)")]
+    [InlineData(@"--a: ""http://evil.example.com/a.png"" 1x; background-image: image-set(var(--a))")]
+    [InlineData(@"--a: ""http://evil.example.com/a.png""; --b: image-set(var(--a) 1x); background-image: var(--b)")]
+    [InlineData(@"--a: ""http://evil.example.com/a.png""; background-image: image-set(env(x, var(--a)) 1x)")]
+    [InlineData(@"--a: ""http://evil.example.com/a.png""; background-image: image-set(--f(var(--a)) 1x)")]
+    [InlineData(@"--a: ""http://evil.example.com/a.png""; background-image: src(var(--a))")]
+    public void SanitizeStyleImageSetCustomPropertyReferenceTest(string style)
+    {
+        var sanitizer = new HtmlSanitizer { AllowCssCustomProperties = true };
+        sanitizer.AllowedSchemes.Clear();
+        sanitizer.AllowedSchemes.Add("https");
+
+        var sanitized = sanitizer.Sanitize($"<div style='{style}'>x</div>");
+
+        Assert.DoesNotContain("image-set", sanitized);
+        Assert.DoesNotContain("src(", sanitized);
+    }
+
+    // A fallback inside image-set() goes through FilterUrl and base URL resolution like a direct argument.
+    [Fact]
+    public void SanitizeStyleImageSetVarFallbackFilterUrlTest()
+    {
+        var sanitizer = new HtmlSanitizer();
+        var seen = new List<string>();
+        sanitizer.FilterUrl += (_, e) => seen.Add(e.OriginalUrl);
+
+        var sanitized = sanitizer.Sanitize(
+            @"<div style=""background-image: image-set(var(--a, &quot;/rel.png&quot;) 1x)"">x</div>", "https://app.example/");
+
+        Assert.Equal(["/rel.png"], seen);
+        Assert.Contains("https://app.example/rel.png", sanitized);
+    }
+
+    // Ordinary strings in custom properties are left alone.
+    [Fact]
+    public void SanitizeStyleCustomPropertyStringKeptTest()
+    {
+        var sanitizer = new HtmlSanitizer { AllowCssCustomProperties = true };
+
+        Assert.Equal(@"<div style=""--label: &quot;Next&quot;; content: var(--label)"">x</div>",
+            sanitizer.Sanitize(@"<div style='--label: ""Next""; content: var(--label)'>x</div>"));
     }
 
     [Fact]
