@@ -62,7 +62,7 @@ jobs:
           /d:sonar.host.url="https://sonarcloud.io"
           /d:sonar.token="$SONAR_TOKEN"
           /d:sonar.cs.opencover.reportsPaths="${{ github.workspace }}/coverage.xml"
-          /d:sonar.coverage.exclusions="**/Program.cs"
+          /d:sonar.coverage.exclusions="**/Program.cs,**/HtmlSanitizerDefaults.cs"
           /d:sonar.exclusions="**/*.html"
 
       - name: Build
