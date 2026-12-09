@@ -877,7 +877,7 @@ public class HtmlSanitizer : IHtmlSanitizer
                 }
                 else
                 {
-                    if (AllowedClasses.Any() && attribute.Name == "class")
+                    if (AllowedClasses.Count > 0 && attribute.Name == "class")
                     {
                         var removedClasses = tag.ClassList.Except(AllowedClasses).ToArray();
 
@@ -1624,7 +1624,11 @@ public class HtmlSanitizer : IHtmlSanitizer
 
         var functions = new List<string>();
 
-        for (var i = 0; i < value.Length; i++)
+        // Each branch leaves i on the last character it consumed; the increment at the end of
+        // the loop body moves past it.
+        var i = 0;
+
+        while (i < value.Length)
         {
             var c = value[i];
 
@@ -1638,27 +1642,29 @@ public class HtmlSanitizer : IHtmlSanitizer
                 var sb = new StringBuilder();
                 var terminated = false;
 
-                for (i++; i < value.Length; i++)
+                i++;
+
+                while (i < value.Length)
                 {
                     var d = value[i];
 
                     if (d == '\\')
                     {
-                        i = ReadCssStringEscape(value, i, sb) - 1;
+                        i = ReadCssStringEscape(value, i, sb);
+                        continue;
                     }
-                    else if (d == c)
+
+                    if (d == c)
                     {
                         terminated = true;
                         break;
                     }
-                    else if (IsCssNewline(d))
-                    {
+
+                    if (IsCssNewline(d))
                         break;
-                    }
-                    else
-                    {
-                        sb.Append(d);
-                    }
+
+                    sb.Append(d);
+                    i++;
                 }
 
                 if (IsInCssStringUrlFunction(functions))
@@ -1683,12 +1689,12 @@ public class HtmlSanitizer : IHtmlSanitizer
                     if (j < value.Length && value[j] != '"' && value[j] != '\'')
                     {
                         // An unquoted url() token: its contents are not tokenized.
-                        for (i = j; i < value.Length && value[i] != ')'; i++)
-                        {
-                            if (value[i] == '\\')
-                                i++;
-                        }
+                        i = j;
 
+                        while (i < value.Length && value[i] != ')')
+                            i += value[i] == '\\' ? 2 : 1;
+
+                        i++;
                         continue;
                     }
                 }
@@ -1706,10 +1712,22 @@ public class HtmlSanitizer : IHtmlSanitizer
             {
                 functions.RemoveAt(functions.Count - 1);
             }
+
+            i++;
         }
 
         return result;
     }
+
+    /// <summary>
+    /// Parses the hex digits of a CSS escape.
+    /// </summary>
+    private static int ParseCssHex(string s, int start, int length) =>
+#if NET
+        int.Parse(s.AsSpan(start, length), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+#else
+        int.Parse(s.Substring(start, length), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+#endif
 
     /// <summary>
     /// Appends the character an escape inside a string stands for and returns the index of the
@@ -1729,7 +1747,7 @@ public class HtmlSanitizer : IHtmlSanitizer
 
         if (hexEnd > j)
         {
-            var codePoint = int.Parse(s.Substring(j, hexEnd - j), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+            var codePoint = ParseCssHex(s, j, hexEnd - j);
 
             if (hexEnd < s.Length && IsCssWhitespace(s[hexEnd]))
                 hexEnd += s[hexEnd] == '\r' && hexEnd + 1 < s.Length && s[hexEnd + 1] == '\n' ? 2 : 1;
@@ -1987,7 +2005,7 @@ public class HtmlSanitizer : IHtmlSanitizer
 
         if (hexEnd > j)
         {
-            var codePoint = int.Parse(css.Substring(j, hexEnd - j), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+            var codePoint = ParseCssHex(css, j, hexEnd - j);
 
             // A single whitespace character (CR LF counting as one) terminates the escape.
             if (hexEnd < css.Length && IsCssWhitespace(css[hexEnd]))
@@ -2025,7 +2043,7 @@ public class HtmlSanitizer : IHtmlSanitizer
 
     private static void AppendDecodedCssChar(StringBuilder sb, char c, string css, int next)
     {
-        if (CssKeptEscapedChars.IndexOf(c) >= 0)
+        if (CssKeptEscapedChars.Contains(c))
             sb.Append('\\').Append(c);
         else if (IsCssNewline(c))
             sb.Append('\\').Append(((int)c).ToString("x", CultureInfo.InvariantCulture)).Append(' ');
@@ -2197,7 +2215,7 @@ public class HtmlSanitizer : IHtmlSanitizer
     /// child list is still the one its group was built from.
     /// </para>
     /// </remarks>
-    private void RemoveTags(IList<IElement> tags)
+    private void RemoveTags(List<IElement> tags)
     {
         if (tags.Count == 0) return;
 
