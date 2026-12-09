@@ -5443,6 +5443,164 @@ zqy1QY1kkPOuMvKWvvmFIwClI2393jVVcp91eda4+J+fIYDbfJa7RY5YcNrZhTuV//9k="">
         var expected = Enumerable.Range(0, Wide).SelectMany(_ => new[] { "o:p", "o:q" });
         Assert.Equal(expected, seen);
     }
+
+    private sealed class CssDecodingSanitizer : HtmlSanitizer
+    {
+        public static string Decode(string css) => DecodeCss(css);
+    }
+
+    // Edge cases of the CSS escape decoder, which every CSS check relies on.
+    [Theory]
+    // A backslash at the end of the input escapes nothing.
+    [InlineData(@"a\", @"a\")]
+    // A single whitespace character (CR LF counting as one) ends a hex escape and is consumed.
+    [InlineData(@"\6a avascript", "javascript")]
+    [InlineData("\\6a\r\nb", "jb")]
+    [InlineData("\\6a\tb", "jb")]
+    [InlineData("\\6a\rb", "jb")]
+    [InlineData(@"\6a", "j")]
+    // NUL, surrogates and code points beyond Unicode decode to U+FFFD.
+    [InlineData(@"\0 x", "\uFFFDx")]
+    [InlineData(@"\D800 x", "\uFFFDx")]
+    [InlineData(@"\110000 x", "\uFFFDx")]
+    [InlineData(@"\1F600 x", "\U0001F600x")]
+    // An escaped newline is a line continuation and is left as written.
+    [InlineData("\"a\\\nb\"", "\"a\\\nb\"")]
+    [InlineData("\"a\\\r\nb\"", "\"a\\\r\nb\"")]
+    [InlineData("\"a\\\rb\"", "\"a\\\rb\"")]
+    // Characters with syntactic meaning stay escaped.
+    [InlineData(@"\22 x", @"\""x")]
+    [InlineData(@"\a x", @"\a x")]
+    [InlineData(@"\(x", @"\(x")]
+    // A decoded slash in front of an asterisk must not start a comment.
+    [InlineData(@"\2f*x*/y", @"\/*x*/y")]
+    [InlineData(@"\/*x*/y", @"\/*x*/y")]
+    // Comments are not recognized inside strings or unquoted url() tokens.
+    [InlineData(@"""/*""x""*/""", @"""/*""x""*/""")]
+    [InlineData("url(a/*b*/c)", "url(a/*b*/c)")]
+    [InlineData("url( a/*b*/c)", "url( a/*b*/c)")]
+    [InlineData("xurl(a/*b*/c)/*d*/", "xurl(ac)")]
+    [InlineData("(/*a*/)", "()")]
+    [InlineData("url(  ", "url(  ")]
+    // An unterminated comment runs to the end of the input.
+    [InlineData("a/*b", "a")]
+    public void DecodeCssEdgeCasesTest(string css, string expected)
+    {
+        Assert.Equal(expected, CssDecodingSanitizer.Decode(css));
+    }
+
+    // A URL string that never ends can't be told apart from the rest of the value, so the
+    // declaration is refused even though the URL itself would be allowed.
+    [Theory]
+    [InlineData(@"background-image: image-set(&quot;https://www.example.com/b.png")]
+    [InlineData(@"background: var(--a, image-set(&quot;https://www.example.com/b.png")]
+    [InlineData(@"background: var(--a, image-set(&quot;https://www.example.com/b.png\")]
+    [InlineData(@"background: var(--a, image-set(&quot;https://www.example.com/b.png&#10;&quot; 1x))")]
+    public void SanitizeStyleImageSetUnterminatedStringTest(string style)
+    {
+        var sanitizer = new HtmlSanitizer();
+
+        Assert.Equal("<div>x</div>", sanitizer.Sanitize($@"<div style=""{style}"">x</div>"));
+    }
+
+    // The contents of an unquoted url() are skipped while looking for URL strings, without
+    // losing track of an image-set() that follows.
+    [Theory]
+    [InlineData(@"background-image: url(https://www.example.com/a.png), image-set(""http://evil.example.com/b.png"" 1x)")]
+    [InlineData(@"background: var(--a, url(https://www.example.com/c.png) image-set(""http://evil.example.com/b.png"" 1x))")]
+    [InlineData(@"background: var(--a, url(https://www.example.com/c\).png) image-set(""http://evil.example.com/b.png"" 1x))")]
+    public void SanitizeStyleImageSetAfterUnquotedUrlTest(string style)
+    {
+        var sanitizer = new HtmlSanitizer();
+        sanitizer.AllowedSchemes.Clear();
+        sanitizer.AllowedSchemes.Add("https");
+
+        Assert.Equal("<div>x</div>", sanitizer.Sanitize($"<div style='{style}'>x</div>"));
+    }
+
+    [Theory]
+    [InlineData(@"background-image: url( https://www.example.com/a.png ), image-set(""https://www.example.com/b.png"" 1x)",
+        @"background-image: url(&quot;https://www.example.com/a.png&quot;), image-set(&quot;https://www.example.com/b.png&quot; 1x)")]
+    [InlineData(@"background-image: url(https://www.example.com/a\).png), image-set(""https://www.example.com/b.png"" 1x)",
+        @"background-image: url(&quot;https://www.example.com/a).png&quot;), image-set(&quot;https://www.example.com/b.png&quot; 1x)")]
+    // Escapes inside a URL string: a quote stays escaped, a newline is dropped like other whitespace.
+    [InlineData(@"background-image: image-set(""https://www.example.com/a\"".png"" 1x)",
+        @"background-image: image-set(&quot;https://www.example.com/a\&quot;.png&quot; 1x)")]
+    [InlineData(@"background-image: image-set(""https://www.example.com/a\a b.png"" 1x)",
+        @"background-image: image-set(&quot;https://www.example.com/ab.png&quot; 1x)")]
+    [InlineData(@"background: var(--a, image-set(""https://www.example.com/b\"".png"" 1x))",
+        @"background: var(--a, image-set(&quot;https://www.example.com/b\&quot;.png&quot; 1x))")]
+    // Escaped quotes and parentheses outside strings start neither a string nor a function.
+    [InlineData(@"background: var(--a, image-set(""https://www.example.com/b.png"" 1x)) \""image""",
+        @"background: var(--a, image-set(&quot;https://www.example.com/b.png&quot; 1x)) \&quot;image&quot;")]
+    [InlineData(@"background: var(--a, src(""https://www.example.com/b.png"")) image\(x",
+        @"background: var(--a, src(&quot;https://www.example.com/b.png&quot;)) image\(x")]
+    [InlineData(@"background: var(--a, url( https://www.example.com/c.png) image-set(""https://www.example.com/b.png"" 1x))",
+        @"background: var(--a, url(https://www.example.com/c.png) image-set(&quot;https://www.example.com/b.png&quot; 1x))")]
+    // An escaped newline inside a string is a line continuation.
+    [InlineData("background: var(--a, image-set(\"https://www.example.com/a\\\nb.png\" 1x))",
+        "background: var(--a, image-set(&quot;https://www.example.com/ab.png&quot; 1x))")]
+    public void SanitizeStyleImageSetAllowedUrlTest(string style, string expected)
+    {
+        var sanitizer = new HtmlSanitizer();
+        sanitizer.AllowedSchemes.Clear();
+        sanitizer.AllowedSchemes.Add("https");
+
+        Assert.Equal($@"<div style=""{expected}"">x</div>", sanitizer.Sanitize($"<div style='{style}'>x</div>"));
+    }
+
+    [Theory]
+    [InlineData("<style>@keyframes k { from { background-image: url(javascript:alert(1)); top: 0 } to { top: 10px } }</style>",
+        "<style>@keyframes k { 0% { top: 0 } 100% { top: 10px } }</style>")]
+    [InlineData("<style>@keyframes k { from { background-image: url(https://www.example.com/a.png) } 50% { behavior: url(x.htc) } }</style>",
+        @"<style>@keyframes k { 0% { background-image: url(""https://www.example.com/a.png"") } 50% { } }</style>")]
+    public void SanitizeStyleSheetKeyframesTest(string html, string expected)
+    {
+        var sanitizer = new HtmlSanitizer();
+        sanitizer.AllowedTags.Add("style");
+        sanitizer.AllowedAtRules.Add(CssRuleType.Keyframes);
+        sanitizer.AllowedAtRules.Add(CssRuleType.Keyframe);
+
+        Assert.Equal(expected, sanitizer.Sanitize(html));
+    }
+
+    // A relative URL that can't be resolved against the base URL is removed.
+    [Theory]
+    [InlineData(@"<a href=""//[::1"">x</a>", "<a>x</a>")]
+    [InlineData(@"<a href=""//a:99999/"">x</a>", "<a>x</a>")]
+    [InlineData(@"<a href=""//exa mple.com/"">x</a>", "<a>x</a>")]
+    [InlineData(@"<img src=""//[::1"">", "<img>")]
+    public void SanitizeUnresolvableRelativeUrlTest(string html, string expected)
+    {
+        var sanitizer = new HtmlSanitizer();
+
+        Assert.Equal(expected, sanitizer.Sanitize(html, "https://base.example.com/"));
+    }
+
+    [Fact]
+    public void HtmlFormatterNamespacedAttributesTest()
+    {
+        var sanitizer = new HtmlSanitizer();
+        sanitizer.AllowedTags.Add("svg");
+        sanitizer.AllowedAttributes.Add("xml:lang");
+        sanitizer.AllowedAttributes.Add("xlink:href");
+        sanitizer.AllowedAttributes.Add("xmlns:xlink");
+        sanitizer.AllowedAttributes.Add("foo:bar");
+        // An attribute in any other namespace is written with its qualified name.
+        sanitizer.PostProcessNode += (_, e) => (e.Node as IElement)?.SetAttribute("urn:x", "p:q", "1");
+
+        var html = @"<svg xml:lang=""en"" xlink:href=""https://www.example.com/"" xmlns:xlink=""http://www.w3.org/1999/xlink"" foo:bar=""1"">x</svg>";
+
+        Assert.Equal(html.Replace(@"foo:bar=""1""", @"foo:bar=""1"" p:q=""1"""), sanitizer.Sanitize(html));
+    }
+
+    [Fact]
+    public void HtmlFormatterAttributeEscapingTest()
+    {
+        var sanitizer = new HtmlSanitizer();
+
+        Assert.Equal(@"<p title=""a&nbsp;b&lt;c&gt;d&amp;e"">x</p>", sanitizer.Sanitize("<p title=\"a\u00a0b<c>d&e\">x</p>"));
+    }
 }
 
 /// <summary>
