@@ -3230,6 +3230,86 @@ zqy1QY1kkPOuMvKWvvmFIwClI2393jVVcp91eda4+J+fIYDbfJa7RY5YcNrZhTuV//9k="">
         Assert.Equal(@"<div>Test</div>", actual);
     }
 
+    private static HtmlSanitizer CreateClassSanitizer(params string[] allowedClasses) => new(new HtmlSanitizerOptions
+    {
+        AllowedTags = new HashSet<string> { "div" },
+        AllowedAttributes = new HashSet<string> { "class" },
+        AllowedClasses = new HashSet<string>(allowedClasses),
+    });
+
+    [Theory]
+    [InlineData(@"<div class=""good"">Test</div>", @"<div class=""good"">Test</div>")]
+    [InlineData(@"<div class="" good  good "">Test</div>", @"<div class="" good  good "">Test</div>")]
+    [InlineData(@"<div class=""bad good bad good"">Test</div>", @"<div class=""good"">Test</div>")]
+    [InlineData("<div class=\"x\tgood\nbad\fgood\roktoo\">Test</div>", @"<div class=""good oktoo"">Test</div>")]
+    [InlineData(@"<div class=""bad"">Test</div>", @"<div>Test</div>")]
+    [InlineData(@"<div class="""">Test</div>", @"<div>Test</div>")]
+    [InlineData(@"<div class=""   "">Test</div>", @"<div>Test</div>")]
+    public void SanitizeClassAttributeTest(string html, string expected)
+    {
+        Assert.Equal(expected, CreateClassSanitizer("good", "oktoo").Sanitize(html));
+    }
+
+    [Fact]
+    public void AllowedClassesAreCaseSensitiveTest()
+    {
+        // HtmlSanitizerOptions builds AllowedClasses with a case-insensitive comparer, but class
+        // names are case-sensitive and have always been matched that way.
+        Assert.Equal(@"<div class=""OK"">Test</div>", CreateClassSanitizer("OK").Sanitize(@"<div class=""ok OK Ok"">Test</div>"));
+
+        var sanitizer = new HtmlSanitizer();
+        sanitizer.AllowedAttributes.Add("class");
+        sanitizer.AllowedClasses.Add("OK");
+        Assert.Equal(@"<div class=""OK"">Test</div>", sanitizer.Sanitize(@"<div class=""ok OK Ok"">Test</div>"));
+    }
+
+    [Fact]
+    public void RemovingCssClassCancelTest()
+    {
+        var sanitizer = CreateClassSanitizer("good");
+        var removed = new List<string>();
+        sanitizer.RemovingCssClass += (s, e) =>
+        {
+            removed.Add(e.CssClass);
+            e.Cancel = e.CssClass == "keep";
+        };
+
+        var actual = sanitizer.Sanitize(@"<div class=""bad keep good bad other"">Test</div>");
+
+        Assert.Equal(@"<div class=""keep good"">Test</div>", actual);
+        Assert.Equal(["bad", "keep", "other"], removed);
+    }
+
+    [Fact]
+    public void RemovingClassAttributeCancelLeavesEmptyAttributeTest()
+    {
+        var sanitizer = CreateClassSanitizer("good");
+        sanitizer.RemovingAttribute += (s, e) => e.Cancel = e.Reason == RemoveReason.ClassAttributeEmpty;
+
+        Assert.Equal(@"<div class="""">Test</div>", sanitizer.Sanitize(@"<div class=""bad worse"">Test</div>"));
+    }
+
+    // Removing classes one at a time through IElement.ClassList was quadratic
+    // in their number, taking tens of seconds and gigabytes of allocations for 100,000 classes.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [TooSlowForThreadTest]
+    public void ManyCssClassesTest(bool duplicates)
+    {
+        const int Count = 100_000;
+        var classes = string.Join(" ", Enumerable.Range(0, Count).Select(i => duplicates ? $"c{i % 2}" : $"c{i}"));
+        var html = $@"<div class=""ok {classes} good"">Test</div>";
+        var sanitizer = CreateClassSanitizer("ok", "good");
+
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var actual = sanitizer.Sanitize(html);
+        stopwatch.Stop();
+
+        Assert.Equal(@"<div class=""ok good"">Test</div>", actual);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(5), $"Sanitizing took {stopwatch.Elapsed}");
+    }
+
     [Fact]
     public void TextTest()
     {

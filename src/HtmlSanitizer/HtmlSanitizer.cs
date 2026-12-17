@@ -829,6 +829,8 @@ public class HtmlSanitizer : IHtmlSanitizer
         SanitizeStyleSheets(dom, baseUrl);
 
         // cleanup attributes
+        ISet<string>? allowedClasses = null;
+
         foreach (var tag in context.QuerySelectorAll("*").ToList())
         {
             if (tag is IHtmlTemplateElement templateElement && templateElement.Content is IDocumentFragment fragment)
@@ -879,13 +881,8 @@ public class HtmlSanitizer : IHtmlSanitizer
                 {
                     if (AllowedClasses.Count > 0 && attribute.Name == "class")
                     {
-                        var removedClasses = tag.ClassList.Except(AllowedClasses).ToArray();
-
-                        foreach (var removedClass in removedClasses)
-                            RemoveCssClass(tag, removedClass, RemoveReason.NotAllowedCssClass);
-
-                        if (tag.ClassList.Length == 0)
-                            RemoveAttribute(tag, attribute, RemoveReason.ClassAttributeEmpty);
+                        allowedClasses ??= GetOrdinalAllowedClasses();
+                        SanitizeClassAttribute(tag, attribute, allowedClasses);
                     }
                     else if (!oldStyleEmpty && attribute.Name == StyleAttributeName && string.IsNullOrEmpty(attribute.Value))
                     {
@@ -2374,17 +2371,75 @@ public class HtmlSanitizer : IHtmlSanitizer
     }
 
     /// <summary>
-    /// Removes a CSS class from a class attribute.
+    /// The ASCII whitespace characters that separate tokens in a <c>class</c> attribute.
     /// </summary>
-    /// <param name="tag">Tag the style belongs to.</param>
-    /// <param name="cssClass">Class to be removed.</param>
-    /// <param name="reason">Reason for removal.</param>
-    private void RemoveCssClass(IElement tag, string cssClass, RemoveReason reason)
-    {
-        var e = new RemovingCssClassEventArgs(tag, cssClass, reason);
-        OnRemovingCssClass(e);
+    private static readonly char[] ClassSeparators = [' ', '\t', '\n', '\f', '\r'];
 
-        if (!e.Cancel)
-            tag.ClassList.Remove(cssClass);
+    /// <summary>
+    /// Returns <see cref="AllowedClasses"/> as a set that matches class names case-sensitively.
+    /// </summary>
+    /// <remarks>
+    /// Class names are case-sensitive. <see cref="AllowedClasses"/> may have been created with a
+    /// case-insensitive comparer (e.g. from <see cref="HtmlSanitizerOptions"/>), but matching has always
+    /// been ordinal, so an ordinal copy is used in that case.
+    /// </remarks>
+    private ISet<string> GetOrdinalAllowedClasses()
+    {
+        if (AllowedClasses is HashSet<string> set
+            && (set.Comparer == EqualityComparer<string>.Default || set.Comparer == StringComparer.Ordinal))
+        {
+            return set;
+        }
+
+        return new HashSet<string>(AllowedClasses, StringComparer.Ordinal);
+    }
+
+    /// <summary>
+    /// Removes CSS classes that are not allowed from a <c>class</c> attribute.
+    /// </summary>
+    /// <remarks>
+    /// The attribute value is scanned once and rewritten at most once. Using <see cref="IElement.ClassList"/>
+    /// here is quadratic in the number of classes.
+    /// </remarks>
+    /// <param name="tag">Tag the class attribute belongs to.</param>
+    /// <param name="attribute">The class attribute.</param>
+    /// <param name="allowedClasses">The allowed classes, matched case-sensitively.</param>
+    private void SanitizeClassAttribute(IElement tag, IAttr attribute, ISet<string> allowedClasses)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var kept = new List<string>();
+        var removedAny = false;
+
+        foreach (var cssClass in attribute.Value.Split(ClassSeparators, StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (!seen.Add(cssClass))
+                continue;
+
+            if (!allowedClasses.Contains(cssClass))
+            {
+                var e = new RemovingCssClassEventArgs(tag, cssClass, RemoveReason.NotAllowedCssClass);
+                OnRemovingCssClass(e);
+
+                if (!e.Cancel)
+                {
+                    removedAny = true;
+                    continue;
+                }
+            }
+
+            kept.Add(cssClass);
+        }
+
+        if (kept.Count == 0)
+        {
+            if (removedAny)
+                tag.SetAttribute(attribute.Name, string.Empty);
+
+            RemoveAttribute(tag, attribute, RemoveReason.ClassAttributeEmpty);
+        }
+        else if (removedAny)
+        {
+            tag.SetAttribute(attribute.Name, string.Join(" ", kept));
+        }
     }
 }
