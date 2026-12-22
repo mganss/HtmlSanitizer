@@ -1068,20 +1068,65 @@ public class HtmlSanitizer : IHtmlSanitizer
 
     private void SanitizeStyleSheet(ICssStyleSheet styleSheet, IElement styleTag, string baseUrl)
     {
-        var i = 0;
+        // Rules are not taken out of the CSS object model. In AngleSharp.Css, reading the Length of
+        // a rule list, reading a rule by index and removing a rule each take time linear in the
+        // length of the list, so removing rules in place, or even walking the list by index, made
+        // a style sheet with many rules take quadratic time. Instead, each rule list is read once,
+        // and the rules that are dropped are left out when the style sheet is written, through
+        // CssRuleReplacementFormatter. Without anything to leave out, the style sheet is written as is.
+        Dictionary<ICssRule, ICssRule?>? replacements = null;
+        SanitizeRuleList(styleSheet.Rules, styleTag, baseUrl, ref replacements);
 
-        while (i < styleSheet.Rules.Length)
-        {
-            var rule = styleSheet.Rules[i];
-            if (!SanitizeStyleRule(rule, styleTag, baseUrl) && RemoveAtRule(styleTag, rule))
-                styleSheet.RemoveAt(i);
-            else i++;
-        }
-
-        styleTag.InnerHtml = styleSheet.ToCss(StyleFormatter).Replace("<", "\\3c ");
+        var formatter = replacements == null ? StyleFormatter : new CssRuleReplacementFormatter(StyleFormatter, replacements);
+        styleTag.InnerHtml = styleSheet.ToCss(formatter).Replace("<", "\\3c ");
     }
 
-    private bool SanitizeStyleRule(ICssRule rule, IElement styleTag, string baseUrl)
+    /// <summary>
+    /// Sanitizes the rules of a rule list.
+    /// </summary>
+    /// <param name="rules">The rule list.</param>
+    /// <param name="styleTag">The style element the rules belong to.</param>
+    /// <param name="baseUrl">The base URL.</param>
+    /// <param name="replacements">The rules to be written differently: <c>null</c> to leave a rule out,
+    /// or a <see cref="FilteredGroupingRule"/> for a grouping rule some of whose rules are left out.
+    /// Created on the first replacement.</param>
+    /// <returns>The rules to be written in place of the list, if any rule of it is replaced; otherwise, <c>null</c>.</returns>
+    private List<ICssRule>? SanitizeRuleList(ICssRuleList rules, IElement styleTag, string baseUrl,
+        ref Dictionary<ICssRule, ICssRule?>? replacements)
+    {
+        // Enumerating the list takes linear time, unlike indexing it (see SanitizeStyleSheet). The
+        // snapshot also keeps the loop intact if a FilterCssRule handler changes the list.
+        var snapshot = rules.ToList();
+        List<ICssRule>? result = null;
+
+        for (var i = 0; i < snapshot.Count; i++)
+        {
+            var rule = snapshot[i];
+            ICssRule? replacement = rule;
+
+            if (!SanitizeStyleRule(rule, styleTag, baseUrl, ref replacements) && RemoveAtRule(styleTag, rule))
+            {
+                replacement = null;
+                replacements ??= new Dictionary<ICssRule, ICssRule?>(ReferenceComparer<ICssRule>.Instance);
+                replacements[rule] = null;
+            }
+            else if (replacements != null && replacements.TryGetValue(rule, out var filtered))
+            {
+                // a grouping rule some of whose rules were left out
+                replacement = filtered;
+            }
+
+            if (result == null && replacement != rule)
+                result = snapshot.GetRange(0, i);
+
+            if (result != null && replacement != null)
+                result.Add(replacement);
+        }
+
+        return result;
+    }
+
+    private bool SanitizeStyleRule(ICssRule rule, IElement styleTag, string baseUrl, ref Dictionary<ICssRule, ICssRule?>? replacements)
     {
         if (!AllowedAtRules.Contains(rule.Type)) return false;
 
@@ -1098,30 +1143,18 @@ public class HtmlSanitizer : IHtmlSanitizer
         }
         else
         {
-            if (rule is ICssGroupingRule groupingRule)
+            if (rule is ICssGroupingRule or ICssKeyframesRule)
             {
-                var i = 0;
+                var childRules = rule is ICssGroupingRule groupingRule ? groupingRule.Rules : ((ICssKeyframesRule)rule).Rules;
+                var kept = SanitizeRuleList(childRules, styleTag, baseUrl, ref replacements);
 
-                while (i < groupingRule.Rules.Length)
-                {
-                    var childRule = groupingRule.Rules[i];
-                    if (!SanitizeStyleRule(childRule, styleTag, baseUrl) && RemoveAtRule(styleTag, childRule))
-                        groupingRule.RemoveAt(i);
-                    else i++;
-                }
+                // SanitizeRuleList creates the replacements when it returns a list
+                if (kept != null)
+                    replacements![rule] = new FilteredGroupingRule(rule, kept, replacements);
             }
             else if (rule is ICssPageRule pageRule)
             {
                 SanitizeStyleDeclaration(styleTag, pageRule.Style, baseUrl);
-            }
-            else if (rule is ICssKeyframesRule keyFramesRule)
-            {
-                foreach (var childRule in keyFramesRule.Rules.OfType<ICssKeyframeRule>()
-                    .Where(r => !SanitizeStyleRule(r, styleTag, baseUrl) && RemoveAtRule(styleTag, r))
-                    .ToList())
-                {
-                    keyFramesRule.Remove(childRule.KeyText);
-                }
             }
             else if (rule is ICssKeyframeRule keyFrameRule)
             {
@@ -1903,6 +1936,97 @@ public class HtmlSanitizer : IHtmlSanitizer
         public ICssProperty Compute(ICssComputeContext context) => this;
         public void ToCss(TextWriter writer, IStyleFormatter formatter) =>
             writer.Write(formatter.Declaration(Name, Value, IsImportant));
+    }
+
+    /// <summary>
+    /// Writes CSS through another formatter, leaving out the rules that are sanitized away and
+    /// writing a <see cref="FilteredGroupingRule"/> in place of a grouping rule some of whose rules
+    /// are, so that a style sheet need not be changed rule by rule (see <see cref="SanitizeStyleSheet"/>).
+    /// </summary>
+    private sealed class CssRuleReplacementFormatter(IStyleFormatter inner, Dictionary<ICssRule, ICssRule?> replacements) : IStyleFormatter
+    {
+        public string Sheet(IEnumerable<IStyleFormattable> rules) => inner.Sheet(Replace(rules));
+        public string BlockRules(IEnumerable<IStyleFormattable> rules) => inner.BlockRules(Replace(rules));
+        public string Declaration(string name, string value, bool important) => inner.Declaration(name, value, important);
+        public string BlockDeclarations(IEnumerable<IStyleFormattable> declarations) => inner.BlockDeclarations(declarations);
+        public string Rule(string name, string value) => inner.Rule(name, value);
+        public string Rule(string name, string prelude, string rules) => inner.Rule(name, prelude, rules);
+        public string Comment(string data) => inner.Comment(data);
+
+        private List<IStyleFormattable> Replace(IEnumerable<IStyleFormattable> rules)
+        {
+            // The list is handed to the inner formatter, not wrapped: it writes each rule with
+            // itself, so a rule that has to know which formatter writes it (a comment rule does)
+            // sees the one it would have seen otherwise.
+            var result = new List<IStyleFormattable>();
+
+            foreach (var rule in rules)
+            {
+                if (rule is ICssRule cssRule && replacements.TryGetValue(cssRule, out var replacement))
+                {
+                    if (replacement != null)
+                        result.Add(replacement);
+                }
+                else
+                {
+                    result.Add(rule);
+                }
+            }
+
+            return result;
+        }
+    }
+
+    /// <summary>
+    /// Stands in for a grouping rule (e.g. <c>@media</c>) or a <c>@keyframes</c> rule some of whose
+    /// rules are left out when the style sheet is written. It exposes the rules that are kept, so a
+    /// formatter that looks at them (e.g. to leave out empty rules) sees the rules that are written,
+    /// and it writes the rule it stands in for through a <see cref="CssRuleReplacementFormatter"/>.
+    /// It is only written, never changed.
+    /// </summary>
+    private sealed class FilteredGroupingRule(ICssRule rule, List<ICssRule> rules, Dictionary<ICssRule, ICssRule?> replacements)
+        : ICssGroupingRule, ICssKeyframesRule
+    {
+        private readonly CssRuleSnapshot _rules = new(rules);
+
+        public CssRuleType Type => rule.Type;
+        public string CssText { get => this.ToCss(); set => throw new NotSupportedException(); }
+        public ICssRule Parent => rule.Parent;
+        public ICssStyleSheet Owner => rule.Owner;
+        public ICssRuleList Rules => _rules;
+        public string Name { get => (rule as ICssKeyframesRule)?.Name ?? string.Empty; set => throw new NotSupportedException(); }
+
+        public void ToCss(TextWriter writer, IStyleFormatter formatter) =>
+            rule.ToCss(writer, new CssRuleReplacementFormatter(formatter, replacements));
+
+        public void SetParent(ICssRule parent) => throw new NotSupportedException();
+        public void SetOwner(ICssStyleSheet sheet) => throw new NotSupportedException();
+        public int Insert(string rule, int index) => throw new NotSupportedException();
+        public void RemoveAt(int index) => throw new NotSupportedException();
+        public void Add(string rule) => throw new NotSupportedException();
+        public void Remove(string key) => throw new NotSupportedException();
+        public ICssKeyframeRule Find(string key) => throw new NotSupportedException();
+    }
+
+    /// <summary>
+    /// A rule list over a list of rules.
+    /// </summary>
+    private sealed class CssRuleSnapshot(List<ICssRule> rules) : ICssRuleList
+    {
+        public ICssRule this[int index] => rules[index];
+        public int Length => rules.Count;
+        public IEnumerator<ICssRule> GetEnumerator() => rules.GetEnumerator();
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => rules.GetEnumerator();
+    }
+
+    /// <summary>
+    /// Compares objects by reference.
+    /// </summary>
+    private sealed class ReferenceComparer<T> : IEqualityComparer<T> where T : class
+    {
+        public static readonly ReferenceComparer<T> Instance = new();
+        public bool Equals(T? x, T? y) => ReferenceEquals(x, y);
+        public int GetHashCode(T obj) => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(obj);
     }
 
     /// <summary>

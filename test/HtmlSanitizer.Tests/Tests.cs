@@ -5644,6 +5644,107 @@ zqy1QY1kkPOuMvKWvvmFIwClI2393jVVcp91eda4+J+fIYDbfJa7RY5YcNrZhTuV//9k="">
         Assert.Equal(expected, sanitizer.Sanitize(html));
     }
 
+    // Reading a rule of an AngleSharp.Css rule list by index, reading its length and removing a
+    // rule from it each take time linear in its length, so walking a style sheet by index and
+    // removing rules from it in place was quadratic in the number of rules: 40,000 empty rules,
+    // 120 KB, took about 20 seconds (GHSA-c6vv-7gh5-8942).
+    [Theory]
+    [InlineData("a{}", "", "", "a { }")] // kept
+    [InlineData("a{}@page{}", "", "", "a { }")] // every other rule removed
+    [InlineData("@page{}", "", "", null)] // all removed
+    [InlineData("a{}@page{}", "@media screen{", "}", "a { }")] // removed from a grouping rule
+    [InlineData("0%{top:0}", "@keyframes k{", "}", null)] // removed from a @keyframes rule
+    [TooSlowForThreadTest]
+    public void ManyCssRulesTest(string unit, string open, string close, string? kept)
+    {
+        const int Count = 100_000;
+        var html = $"<style>{open}{string.Concat(Enumerable.Repeat(unit, Count))}{close}</style>";
+        var sanitizer = new HtmlSanitizer();
+        sanitizer.AllowedTags.Add("style");
+        sanitizer.AllowedAtRules.Add(CssRuleType.Media);
+        sanitizer.AllowedAtRules.Add(CssRuleType.Keyframes);
+
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var actual = sanitizer.Sanitize(html);
+        stopwatch.Stop();
+
+        var rules = kept == null ? [] : Enumerable.Repeat(kept, Count);
+        var expected = open switch
+        {
+            "" => string.Join("\n", rules), // the line breaks the formatter writes, normalized by the HTML parser
+            "@media screen{" => $"@media screen {{ {string.Join(" ", rules)} }}",
+            _ => "@keyframes k { }",
+        };
+        Assert.Equal($"<style>{expected}</style>", actual);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(5), $"Sanitizing took {stopwatch.Elapsed}");
+    }
+
+    // Rules that are sanitized away are left out when the style sheet is written, through the
+    // configured formatter, rather than removed from it: the formatter has to see what is kept,
+    // including in nested grouping rules, and comment rules have to be written as it writes them.
+    [Theory]
+    [InlineData("default", "/* c */ a{color:red} @page{} @media screen{@page{} @supports (x:y){@page{} b{top:0}}}",
+        "\na { color: rgba(255, 0, 0, 1) }\n@media screen { @supports (x: y) { b { top: 0 } } }")]
+    [InlineData("minify", "a{color:red} @page{} @media screen{@page{} @supports (x:y){@page{} b{top:0}}}",
+        "a{color:rgba(255, 0, 0, 1)}@media screen{@supports (x: y){b{top:0}}}")]
+    // the minifying formatter leaves out a grouping rule that is empty once the removed rules are left out
+    [InlineData("minify", "a{color:red} @media screen{@page{} @supports (x:y){@page{}}}", "a{color:rgba(255, 0, 0, 1)}")]
+    [InlineData("minify", "@media screen{@page{}}", "")]
+    [InlineData("minify-comments", "/* c */ a{color:red} @media screen{/* d */ @page{}}", "/* c */a{color:rgba(255, 0, 0, 1)}@media screen{/* d */}")]
+    [InlineData("pretty", "@media screen{@page{} b{top:0}}", "@media screen { \n\tb {\n\t\ttop: 0;\n\t}\n}")]
+    public void SanitizeStyleSheetRemovedRulesFormatterTest(string formatter, string css, string expected)
+    {
+        var sanitizer = new HtmlSanitizer
+        {
+            StyleFormatter = formatter switch
+            {
+                "minify" => new MinifyStyleFormatter(),
+                "minify-comments" => new MinifyStyleFormatter { ShouldKeepComments = true },
+                "pretty" => new PrettyStyleFormatter(),
+                _ => CssStyleFormatter.Instance,
+            }
+        };
+        sanitizer.AllowedTags.Add("style");
+        sanitizer.AllowedAtRules.Add(CssRuleType.Media);
+        sanitizer.AllowedAtRules.Add(CssRuleType.Supports);
+
+        var actual = sanitizer.Sanitize($"<style>{css}</style>");
+
+        Assert.Equal($"<style>{expected}</style>", actual);
+    }
+
+    // A keyframe that is sanitized away is left out by identity: removing it by its key, as
+    // ICssKeyframesRule.Remove does, would remove the first keyframe with that key instead.
+    [Fact]
+    public void SanitizeStyleSheetKeyframesSameKeyTest()
+    {
+        var sanitizer = new HtmlSanitizer();
+        sanitizer.AllowedTags.Add("style");
+        sanitizer.AllowedAtRules.Add(CssRuleType.Keyframes);
+        sanitizer.AllowedAtRules.Add(CssRuleType.Keyframe);
+        sanitizer.FilterCssRule += (s, e) => e.Cancel = e.CssRule is ICssKeyframeRule { KeyText: "0%" } k && k.Style.GetPropertyValue("top") == "10px";
+
+        var actual = sanitizer.Sanitize("<style>@keyframes k { 0% { top: 0 } 0% { top: 10px } 100% { top: 10px } }</style>");
+
+        Assert.Equal("<style>@keyframes k { 0% { top: 0 } 100% { top: 10px } }</style>", actual);
+    }
+
+    // A rule that a RemovingAtRule handler keeps stays in a grouping rule, unsanitized, as before.
+    [Fact]
+    public void SanitizeStyleSheetRemovingAtRuleCancelledInGroupTest()
+    {
+        var sanitizer = new HtmlSanitizer();
+        sanitizer.AllowedTags.Add("style");
+        sanitizer.AllowedAtRules.Add(CssRuleType.Media);
+        var removing = new List<CssRuleType>();
+        sanitizer.RemovingAtRule += (s, e) => { removing.Add(e.Rule.Type); e.Cancel = e.Rule.Type == CssRuleType.Page; };
+
+        var actual = sanitizer.Sanitize("<style>@media screen { @page { margin: 0 } @font-face { font-family: x } a { top: 0 } }</style>");
+
+        Assert.Equal("<style>@media screen { @page { margin: 0 } a { top: 0 } }</style>", actual);
+        Assert.Equal([CssRuleType.Page, CssRuleType.FontFace], removing);
+    }
+
     // A relative URL that can't be resolved against the base URL is removed.
     [Theory]
     [InlineData(@"<a href=""//[::1"">x</a>", "<a>x</a>")]
