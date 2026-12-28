@@ -1595,13 +1595,15 @@ public class HtmlSanitizer : IHtmlSanitizer
     };
 
     /// <summary>
-    /// The CSS functions that are replaced by another value (possibly one of their own arguments)
-    /// before the function they are written in sees its arguments. Functions whose name starts
-    /// with <c>--</c> (custom functions) are treated the same way.
+    /// The CSS functions whose string arguments are known not to become arguments of the function
+    /// they are written in: <c>url()</c> is checked separately, <c>type()</c> holds a MIME type and
+    /// the others are conditions of <c>if()</c>. Any other function may be a substitution function,
+    /// i.e. be replaced by one of its own arguments (<c>var()</c>, <c>if()</c>, <c>random-item()</c>,
+    /// custom functions etc.). Browsers keep adding those, so unknown functions are taken to be one.
     /// </summary>
-    private static readonly HashSet<string> CssSubstitutionFunctions = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly HashSet<string> CssNonSubstitutionFunctions = new(StringComparer.OrdinalIgnoreCase)
     {
-        "var", "env", "inherit", "if", "attr",
+        "url", "type", "style", "supports", "media",
     };
 
     /// <summary>
@@ -1612,20 +1614,20 @@ public class HtmlSanitizer : IHtmlSanitizer
         "var", "inherit",
     };
 
-    private static bool IsCssSubstitutionFunction(string name) =>
-        CssSubstitutionFunctions.Contains(name) || name.StartsWith("--", StringComparison.Ordinal);
-
     /// <summary>
     /// Determines whether a string written at this point ends up an argument of one of the
-    /// <see cref="CssStringUrlFunctions"/>, i.e. whether the innermost open function that is not a
-    /// substitution function is one of them.
+    /// <see cref="CssStringUrlFunctions"/>, i.e. whether one of them is open with no
+    /// <see cref="CssNonSubstitutionFunctions"/> open inside it.
     /// </summary>
     private static bool IsInCssStringUrlFunction(List<string> functions)
     {
         for (var k = functions.Count - 1; k >= 0; k--)
         {
-            if (!IsCssSubstitutionFunction(functions[k]))
-                return CssStringUrlFunctions.Contains(functions[k]);
+            if (CssStringUrlFunctions.Contains(functions[k]))
+                return true;
+
+            if (CssNonSubstitutionFunctions.Contains(functions[k]))
+                return false;
         }
 
         return false;
@@ -1633,8 +1635,8 @@ public class HtmlSanitizer : IHtmlSanitizer
 
     /// <summary>
     /// Finds the strings in a decoded CSS value that browsers treat as URLs: those given as
-    /// arguments to one of the <see cref="CssStringUrlFunctions"/>, directly or inside a
-    /// substitution function (e.g. as the fallback of a <c>var()</c>) written there.
+    /// arguments to one of the <see cref="CssStringUrlFunctions"/>, directly or inside
+    /// another function that may be substituted (e.g. as the fallback of a <c>var()</c>).
     /// </summary>
     /// <param name="value">The decoded declaration value.</param>
     /// <param name="refuseReferences">Whether a custom property reference (<c>var()</c>,

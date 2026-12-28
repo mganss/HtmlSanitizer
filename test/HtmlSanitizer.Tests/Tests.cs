@@ -4458,6 +4458,16 @@ zqy1QY1kkPOuMvKWvvmFIwClI2393jVVcp91eda4+J+fIYDbfJa7RY5YcNrZhTuV//9k="">
     [InlineData(@"background-image: image-set(inherit(--q, ""http://evil.example.com/a.png"") var(--a, 1x))")]
     [InlineData(@"background-image: image-set(--f(""http://evil.example.com/a.png"") var(--a, 1x))")]
     [InlineData(@"background-image: src(var(--a, ""http://evil.example.com/a.png""))")]
+    [InlineData(@"background-image: image-set(var(--a, random-item(--k, ""http://evil.example.com/a.png"", ""http://evil.example.com/a.png"")) 1x)")]
+    [InlineData(@"background-image: image-set(random-item(--k, ""http://evil.example.com/a.png"") var(--a, 1x))")]
+    [InlineData(@"background: image-set(random-item(--k, ""http://evil.example.com/a.png"") var(--a, 1x))")]
+    [InlineData(@"background-image: -webkit-image-set(random-item(--k, ""http://evil.example.com/a.png"") var(--a, 1x))")]
+    [InlineData(@"cursor: image-set(random-item(--k, ""http://evil.example.com/a.png"") var(--a, 1x)), auto")]
+    [InlineData(@"background-image: src(var(--a, random-item(--k, ""http://evil.example.com/a.png"")))")]
+    // Functions that are not known are taken to be substitution functions.
+    [InlineData(@"background-image: image-set(var(--a, first-valid(""http://evil.example.com/a.png"")) 1x)")]
+    [InlineData(@"background-image: image-set(var(--a, unknown(""http://evil.example.com/a.png"")) 1x)")]
+    [InlineData(@"background-image: image-set(var(--a, (""http://evil.example.com/a.png"")) 1x)")]
     public void SanitizeStyleImageSetDisallowedUrlTest(string style)
     {
         var sanitizer = new HtmlSanitizer();
@@ -4479,6 +4489,8 @@ zqy1QY1kkPOuMvKWvvmFIwClI2393jVVcp91eda4+J+fIYDbfJa7RY5YcNrZhTuV//9k="">
     [InlineData(@"--a: ""http://evil.example.com/a.png""; background-image: image-set(env(x, var(--a)) 1x)")]
     [InlineData(@"--a: ""http://evil.example.com/a.png""; background-image: image-set(--f(var(--a)) 1x)")]
     [InlineData(@"--a: ""http://evil.example.com/a.png""; background-image: src(var(--a))")]
+    [InlineData(@"--a: ""http://evil.example.com/a.png""; background-image: image-set(random-item(--k, var(--a)) 1x)")]
+    [InlineData(@"--a: image-set(random-item(--k, ""http://evil.example.com/a.png"") 1x); background-image: var(--a)")]
     public void SanitizeStyleImageSetCustomPropertyReferenceTest(string style)
     {
         var sanitizer = new HtmlSanitizer { AllowCssCustomProperties = true };
@@ -4504,6 +4516,24 @@ zqy1QY1kkPOuMvKWvvmFIwClI2393jVVcp91eda4+J+fIYDbfJa7RY5YcNrZhTuV//9k="">
 
         Assert.Equal(["/rel.png"], seen);
         Assert.Contains("https://app.example/rel.png", sanitized);
+    }
+
+    // Only the strings that can become URLs are treated as such, not MIME types or conditions.
+    [Theory]
+    [InlineData(@"image-set(var(--a, ""/rel.png"") type(""image/png"") 1x)")]
+    [InlineData(@"image-set(var(--a, ""/rel.png"" type(""image/png"")) 1x)")]
+    [InlineData(@"image-set(var(--a, random-item(--k, ""/rel.png"")) 1x)")]
+    [InlineData(@"image-set(var(--a, if(style(--b: ""x""): ""/rel.png"")) 1x)")]
+    public void SanitizeStyleImageSetNonUrlStringsKeptTest(string value)
+    {
+        var sanitizer = new HtmlSanitizer();
+        var seen = new List<string>();
+        sanitizer.FilterUrl += (_, e) => seen.Add(e.OriginalUrl);
+
+        var sanitized = sanitizer.Sanitize($"<div style='background-image: {value}'>x</div>", "https://app.example/");
+
+        Assert.Equal(["/rel.png"], seen);
+        Assert.Equal($@"<div style=""background-image: {value.Replace("/rel.png", "https://app.example/rel.png").Replace("\"", "&quot;")}"">x</div>", sanitized);
     }
 
     // Ordinary strings in custom properties are left alone.
