@@ -3892,10 +3892,106 @@ zqy1QY1kkPOuMvKWvvmFIwClI2393jVVcp91eda4+J+fIYDbfJa7RY5YcNrZhTuV//9k="">
     [Fact]
     public void ReplacementCharacterTest()
     {
+        // The string is never closed, so where the URL ends is anyone's guess and it is refused.
         var html = @"<span style=""background-image: var(--urlSpellingErrorV2,url(&quot;https://www.example.com/))"">Ipsum</span>";
         var sanitizer = new HtmlSanitizer();
         var sanitized = sanitizer.Sanitize(html);
-        Assert.Equal(html, sanitized);
+        Assert.Equal("<span>Ipsum</span>", sanitized);
+    }
+
+    // The end of a URL must be judged like a browser does. Otherwise the rest of it ends up outside
+    // the url() and is read as further declarations that were never checked.
+    // see https://github.com/mganss/HtmlSanitizer/security/advisories/GHSA-cqm2-c9rc-gqgv
+    [Theory]
+    [InlineData(@"background-image:var(--a, url(https://cdn.example/a.png';zoom:3;background-image:none;x:'))", "")]
+    [InlineData(@"background-image:var(--a, ur/**/l(https://cdn.example/a.png';zoom:3;background-image:none;x:'))", "")]
+    [InlineData(@"background-image:url('b"";zoom:3;x:""')", "")]
+    [InlineData(@"background-image:url('b"";zoom:3;x:""')", "https://base.example/")]
+    [InlineData(@"background-image:url('b"";color:red;x:""')", "https://base.example/")]
+    [InlineData(@"font-family:""url(b\"";zoom:3;x:\""""", "https://base.example/")]
+    [InlineData(@"content:""url(b\"";zoom:3;x:\"")""", "https://base.example/")]
+    public void SanitizeStyleUrlEndInjectionTest(string style, string baseUrl)
+    {
+        var sanitizer = new HtmlSanitizer();
+        sanitizer.AllowedTags.Add("style");
+
+        var attribute = sanitizer.SanitizeDom($"<p style=\"{style.Replace("\"", "&quot;")}\">t</p>", baseUrl);
+        AssertNoInjection(attribute.QuerySelector("p")!.GetStyle());
+
+        var sheet = sanitizer.SanitizeDom($"<style>p{{{style}}}</style><p>t</p>", baseUrl);
+        foreach (var rule in ((IHtmlStyleElement)sheet.QuerySelector("style")!).Sheet is ICssStyleSheet s ? s.Rules.OfType<ICssStyleRule>() : [])
+            AssertNoInjection(rule.Style);
+
+        static void AssertNoInjection(ICssStyleDeclaration declarations) =>
+            Assert.All(declarations, d => Assert.Contains(d.Name, new[] { "background-image", "font-family", "content" }));
+    }
+
+    // FilterUrl has to be given the URL that the browser loads, not a part of it or its escaped form.
+    [Theory]
+    [InlineData(@"background-image:url(""https://cdn.example'.evil.example/x"")", "https://cdn.example'.evil.example/x")]
+    [InlineData(@"background-image:url(""https://cdn.example).evil.example/x"")", "https://cdn.example).evil.example/x")]
+    [InlineData(@"background-image:url(""https://cdn.example)@evil.example/x"")", "https://cdn.example)@evil.example/x")]
+    [InlineData(@"background-image:var(--a, url(""\a //evil.example/x""))", "//evil.example/x")]
+    [InlineData(@"background-image:var(--a, url(\a //evil.example/x))", "//evil.example/x")]
+    [InlineData(@"background-image:var(--a, url(""https://cdn.example\a .evil.example/x""))", "https://cdn.example.evil.example/x")]
+    [InlineData(@"background-image:var(--a, url(https://cdn.example/a\)b))", "https://cdn.example/a)b")]
+    public void SanitizeStyleUrlFilterSeesWholeUrlTest(string style, string expected)
+    {
+        var urls = new List<string>();
+        var sanitizer = new HtmlSanitizer();
+        sanitizer.FilterUrl += (_, e) =>
+        {
+            urls.Add(e.OriginalUrl);
+            e.SanitizedUrl = null;
+        };
+
+        var sanitized = sanitizer.Sanitize($"<p style=\"{style.Replace("\"", "&quot;")}\">t</p>");
+
+        Assert.Equal("<p>t</p>", sanitized);
+        Assert.Equal(expected, Assert.Single(urls));
+    }
+
+    [Fact]
+    public void SanitizeStyleUrlFilterUnlistedHostTest()
+    {
+        var sanitizer = new HtmlSanitizer();
+        sanitizer.FilterUrl += (_, e) =>
+        {
+            if (!e.OriginalUrl.StartsWith("https://cdn.example/")) e.SanitizedUrl = null;
+        };
+
+        var sanitized = sanitizer.Sanitize(@"<p style=""background-image:var(--a, url(https://cdn.example/a.png';background-image:var(--a, image-set(&quot;https://other.example/x&quot; 1x));x:'))"">t</p>");
+
+        Assert.Equal("<p>t</p>", sanitized);
+    }
+
+    // A URL returned by a FilterUrl handler is escaped, so it can't end the url() either.
+    [Theory]
+    [InlineData(@"background-image:url(""a.png"")")]
+    [InlineData(@"background-image:var(--a, url(a.png))")]
+    public void SanitizeStyleUrlFilterResultIsEscapedTest(string style)
+    {
+        var sanitizer = new HtmlSanitizer();
+        sanitizer.FilterUrl += (_, e) => e.SanitizedUrl = "b\");zoom:3;x:(\"";
+
+        var dom = sanitizer.SanitizeDom($"<p style=\"{style.Replace("\"", "&quot;")}\">t</p>");
+
+        Assert.Equal("background-image", Assert.Single(dom.QuerySelector("p")!.GetStyle()).Name);
+    }
+
+    [Theory]
+    [InlineData(@"url(""https://cdn.example/it's.png"")", @"url(""https://cdn.example/it's.png"")")]
+    [InlineData(@"url(""https://cdn.example/a(1).png"")", @"url(""https://cdn.example/a(1).png"")")]
+    [InlineData(@"url('https://cdn.example/a.png')", @"url(""https://cdn.example/a.png"")")]
+    [InlineData(@"url( https://cdn.example/a.png )", @"url(""https://cdn.example/a.png"")")]
+    [InlineData(@"var(--a, url(https://cdn.example/a.png))", @"var(--a, url(https://cdn.example/a.png))")]
+    [InlineData(@"var(--a, url(https://cdn.example/a\)b.png))", @"var(--a, url(""https://cdn.example/a)b.png""))")]
+    public void SanitizeStyleUrlKeptTest(string value, string expected)
+    {
+        var sanitizer = new HtmlSanitizer();
+        var dom = sanitizer.SanitizeDom($"<p style=\"background-image:{value.Replace("\"", "&quot;")}\">t</p>");
+
+        Assert.Equal("background-image: " + expected, dom.QuerySelector("p")!.GetAttribute("style"));
     }
 
     [Fact]

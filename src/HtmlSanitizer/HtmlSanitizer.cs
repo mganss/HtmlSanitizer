@@ -69,10 +69,9 @@ public class HtmlSanitizer : IHtmlSanitizer
 
     // IE6 <http://heideri.ch/jso/#80>
     private static readonly Regex CssExpression = new(@"[eE\uFF25\uFF45][xX\uFF38\uFF58][pP\uFF30\uFF50][rR\u0280\uFF32\uFF52][eE\uFF25\uFF45][sS\uFF33\uFF53]{2}[iI\u026A\uFF29\uFF49][oO\uFF2F\uFF4F][nN\u0274\uFF2E\uFF4E]", RegexOptions.Compiled);
-    // Whitespace is allowed around the parenthesis and around the quotes, as a browser tokenizing
-    // url() would. The whitespace runs are atomic so the pattern can't backtrack into them, which
-    // is what made the earlier permissive version vulnerable to ReDoS (see 7fb4f86).
-    private static readonly Regex CssUrl = new(@"[Uu][Rr\u0280][Ll\u029F](?>\s*)\((?>\s*)(['""]?)([^'"")]*)(['""]?)(?>\s*)\)?", RegexOptions.Compiled);
+    // Only detects that there is a url(); where its URL ends is up to ReadCssUrlFunction. The
+    // whitespace run is atomic so the pattern can't backtrack into it (see 7fb4f86).
+    private static readonly Regex CssUrl = new(@"[Uu][Rr\u0280][Ll\u029F](?>\s*)\(", RegexOptions.Compiled);
     private static readonly Regex WhitespaceRegex = new(@"\s+", RegexOptions.Compiled);
     private static readonly CssParserOptions cssParserOptions = new()
     {
@@ -1518,32 +1517,19 @@ public class HtmlSanitizer : IHtmlSanitizer
         //
         // Besides url(), a URL can also be written as a plain string argument of image-set() (and
         // its -webkit- alias) or image(); browsers load those just the same, so they go through the
-        // same checks.
+        // same checks. Both are found by scanning the value the way a CSS tokenizer would: where a
+        // URL ends has to be judged like a browser does, or the rest of it would end up outside the
+        // url() when the value is rebuilt, and be read as further, unchecked declarations.
         //
         // A string can also reach one of those functions through a substitution function such as
         // var(): as its fallback, written inside it, or, where custom properties are allowed, as the
         // value of a custom property it references. A fallback is checked like a direct argument; a
         // reference can't be checked here, so the declaration is refused.
-        var stringUrls = FindCssStringUrls(value, refuseReferences: AllowCssCustomProperties);
+        var candidates = FindCssUrls(value, refuseReferences: AllowCssCustomProperties);
 
-        // A string that never ends inside one of those functions can't be told apart from the
-        // rest of the value reliably.
-        if (stringUrls == null)
+        // A malformed URL can't be told apart from the rest of the value reliably.
+        if (candidates == null)
             return null;
-
-        var candidates = CssUrl.Matches(value).Cast<Match>()
-            .Select(m => (m.Index, m.Length, Url: m.Groups[2].Value, Quote: m.Groups[1].Value, EndQuote: m.Groups[3].Value, IsString: false))
-            .Concat(stringUrls.Select(s => (s.Index, s.Length, s.Url, Quote: s.Quote.ToString(), EndQuote: s.Quote.ToString(), IsString: true)))
-            .OrderBy(u => u.Index)
-            .ToList();
-
-        // Something that looks like url() inside a URL string (or the other way around) means
-        // the value can't be rewritten piece by piece.
-        for (var i = 1; i < candidates.Count; i++)
-        {
-            if (candidates[i].Index < candidates[i - 1].Index + candidates[i - 1].Length)
-                return null;
-        }
 
         var urls = candidates
             .Select(u => (Candidate: u, Url: WhitespaceRegex.Replace(u.Url, string.Empty)))
@@ -1565,16 +1551,20 @@ public class HtmlSanitizer : IHtmlSanitizer
         {
             sb.Append(value, ix, candidate.Index - ix);
 
-            if (candidate.IsString)
+            if (!candidate.IsUrlFunction)
             {
-                AppendCssString(sb, url!, candidate.Quote[0]);
+                AppendCssString(sb, url!, candidate.Quote);
             }
             else
             {
                 sb.Append("url(");
-                sb.Append(candidate.Quote);
-                sb.Append(url);
-                sb.Append(candidate.EndQuote);
+
+                // Only a URL that needs no escaping can be written without quotes.
+                if (candidate.Quote == '\0' && url!.All(c => c > ' ' && c != '\x7f' && !"'\"()\\".Contains(c)))
+                    sb.Append(url);
+                else
+                    AppendCssString(sb, url!, candidate.Quote == '\0' ? '"' : candidate.Quote);
+
                 sb.Append(')');
             }
 
@@ -1634,7 +1624,7 @@ public class HtmlSanitizer : IHtmlSanitizer
     }
 
     /// <summary>
-    /// Finds the strings in a decoded CSS value that browsers treat as URLs: those given as
+    /// Finds the URLs in a decoded CSS value: those in a <c>url()</c>, and the strings given as
     /// arguments to one of the <see cref="CssStringUrlFunctions"/>, directly or inside
     /// another function that may be substituted (e.g. as the fallback of a <c>var()</c>).
     /// </summary>
@@ -1642,16 +1632,18 @@ public class HtmlSanitizer : IHtmlSanitizer
     /// <param name="refuseReferences">Whether a custom property reference (<c>var()</c>,
     /// <c>inherit()</c>) or a custom function inside one of those functions makes the value
     /// unacceptable, because what it stands for may be a URL string that was never checked as one.</param>
-    /// <returns>Each string's position (including its quotes), its unescaped contents and its
-    /// quote character, or <c>null</c> if such a string is not terminated or a reference is
+    /// <returns>Each URL's position (of the string including its quotes, or of the whole
+    /// <c>url()</c>), its unescaped contents, its quote character (<c>'\0'</c> if it has none) and
+    /// whether it is a <c>url()</c>; or <c>null</c> if a URL is malformed or a reference is
     /// refused.</returns>
-    private static List<(int Index, int Length, string Url, char Quote)>? FindCssStringUrls(string value, bool refuseReferences)
+    private static List<(int Index, int Length, string Url, char Quote, bool IsUrlFunction)>? FindCssUrls(string value, bool refuseReferences)
     {
-        var result = new List<(int Index, int Length, string Url, char Quote)>();
+        var result = new List<(int Index, int Length, string Url, char Quote, bool IsUrlFunction)>();
 
-        // Fast path: none of the functions can be present without "image" or "src".
+        // Fast path: there is no url(), and none of the functions can be present without "image" or "src".
         if (value.IndexOf("image", StringComparison.OrdinalIgnoreCase) < 0
-            && value.IndexOf("src", StringComparison.OrdinalIgnoreCase) < 0)
+            && value.IndexOf("src", StringComparison.OrdinalIgnoreCase) < 0
+            && !CssUrl.IsMatch(value))
             return result;
 
         var functions = new List<string>();
@@ -1701,35 +1693,35 @@ public class HtmlSanitizer : IHtmlSanitizer
 
                 if (IsInCssStringUrlFunction(functions))
                 {
-                    if (!terminated)
+                    // Something that looks like url() inside a URL string is refused as well.
+                    if (!terminated || CssUrl.IsMatch(value.Substring(start, i - start)))
                         return null;
 
-                    result.Add((start, i - start + 1, sb.ToString(), c));
+                    result.Add((start, i - start + 1, sb.ToString(), c, false));
                 }
             }
             else if (c == '(')
             {
-                var name = ReadCssFunctionName(value, i);
+                // Whitespace in front of the parenthesis is tolerated for url() only.
+                var nameEnd = i;
 
-                if (IsCssUrlFunctionName(name))
+                while (nameEnd > 0 && IsCssWhitespace(value[nameEnd - 1]))
+                    nameEnd--;
+
+                var name = ReadCssFunctionName(value, nameEnd);
+
+                if (name.Length >= 3 && IsCssUrlFunctionName(name.Substring(name.Length - 3)))
                 {
-                    var j = i + 1;
+                    if (!ReadCssUrlFunction(value, i, out var end, out var url, out var quote))
+                        return null;
 
-                    while (j < value.Length && IsCssWhitespace(value[j]))
-                        j++;
-
-                    if (j < value.Length && value[j] != '"' && value[j] != '\'')
-                    {
-                        // An unquoted url() token: its contents are not tokenized.
-                        i = j;
-
-                        while (i < value.Length && value[i] != ')')
-                            i += value[i] == '\\' ? 2 : 1;
-
-                        i++;
-                        continue;
-                    }
+                    result.Add((nameEnd - 3, end - (nameEnd - 3), url, quote, true));
+                    i = end;
+                    continue;
                 }
+
+                if (nameEnd != i)
+                    name = string.Empty;
 
                 if (refuseReferences
                     && (CssReferenceFunctions.Contains(name) || name.StartsWith("--", StringComparison.Ordinal))
@@ -1749,6 +1741,74 @@ public class HtmlSanitizer : IHtmlSanitizer
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// Reads the argument of a <c>url()</c> the way a CSS tokenizer would: a quoted URL ends at the
+    /// first matching quote that is not escaped, an unquoted one can't contain quotes, parentheses
+    /// or whitespace unless they are escaped.
+    /// </summary>
+    /// <param name="s">The decoded declaration value.</param>
+    /// <param name="open">The index of the opening parenthesis.</param>
+    /// <param name="end">The index after the closing parenthesis.</param>
+    /// <param name="url">The unescaped URL.</param>
+    /// <param name="quote">The quote character, <c>'\0'</c> if the URL is not quoted.</param>
+    /// <returns><c>false</c> if the <c>url()</c> is malformed. A missing closing parenthesis at the
+    /// end of the value is not an error, an unterminated string is.</returns>
+    private static bool ReadCssUrlFunction(string s, int open, out int end, out string url, out char quote)
+    {
+        var sb = new StringBuilder();
+        var i = SkipCssWhitespace(s, open + 1);
+
+        quote = i < s.Length && (s[i] == '"' || s[i] == '\'') ? s[i++] : '\0';
+
+        var terminated = quote == '\0';
+
+        while (i < s.Length)
+        {
+            var c = s[i];
+
+            if (c == '\\')
+            {
+                i = ReadCssStringEscape(s, i, sb);
+                continue;
+            }
+
+            if (quote != '\0')
+            {
+                if (c == quote)
+                {
+                    terminated = true;
+                    i++;
+                    break;
+                }
+
+                if (IsCssNewline(c))
+                    break;
+            }
+            else if (c == ')' || c == '(' || c == '"' || c == '\'' || IsCssWhitespace(c))
+            {
+                // Anything but the end of the url() is caught by the check for it below.
+                break;
+            }
+
+            sb.Append(c);
+            i++;
+        }
+
+        i = SkipCssWhitespace(s, i);
+        url = sb.ToString();
+        end = Math.Min(i + 1, s.Length);
+
+        return terminated && (i == s.Length || s[i] == ')');
+    }
+
+    private static int SkipCssWhitespace(string s, int i)
+    {
+        while (i < s.Length && IsCssWhitespace(s[i]))
+            i++;
+
+        return i;
     }
 
     /// <summary>
