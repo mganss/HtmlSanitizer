@@ -1138,6 +1138,9 @@ public class HtmlSanitizer : IHtmlSanitizer
 
         if (rule is ICssStyleRule styleRule)
         {
+            if (!IsSelfContainedSelector(styleRule.SelectorText))
+                return false;
+
             SanitizeStyleDeclaration(styleTag, styleRule.Style, baseUrl);
         }
         else
@@ -1173,6 +1176,79 @@ public class HtmlSanitizer : IHtmlSanitizer
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// Determines whether a browser reading a selector is sure to find nothing but a selector in it.
+    /// </summary>
+    /// <remarks>
+    /// The parser tolerates invalid selectors, because it doesn't know every selector that browsers
+    /// do (e.g. <c>::-webkit-scrollbar</c>). It keeps such a selector as the text up to the next
+    /// <c>{</c>, which can include whole at-rules: a browser may well recover earlier, and read
+    /// <c>@;@import "x";p</c> as an <c>@import</c> followed by a rule. No selector contains
+    /// <c>@</c>, <c>;</c>, a brace or a <c>url()</c>, unless it is escaped or in a string, nor a
+    /// string, comment or escape that doesn't end, which could take in what is written after it.
+    /// </remarks>
+    /// <param name="selector">The text of the selector.</param>
+    /// <returns><c>true</c> if the selector can be kept; otherwise, <c>false</c>.</returns>
+    private static bool IsSelfContainedSelector(string? selector)
+    {
+        if (selector == null)
+            return false;
+
+        // The selector without its strings and comments, to look for url() in
+        var rest = new StringBuilder(selector.Length);
+
+        for (var i = 0; i < selector.Length; i++)
+        {
+            var c = selector[i];
+
+            switch (c)
+            {
+                case '@' or ';' or '{' or '}':
+                    return false;
+
+                case '\\':
+                    if (i + 1 >= selector.Length || IsCssNewline(selector[i + 1]))
+                        return false;
+
+                    rest.Append(c).Append(selector[++i]);
+                    break;
+
+                case '"' or '\'':
+                    for (i++; i < selector.Length && selector[i] != c; i++)
+                    {
+                        if (selector[i] == '\\')
+                            i++;
+                        else if (IsCssNewline(selector[i]))
+                            return false;
+                    }
+
+                    if (i >= selector.Length)
+                        return false;
+
+                    rest.Append(' ');
+                    break;
+
+                case '/' when i + 1 < selector.Length && selector[i + 1] == '*':
+                    var end = selector.IndexOf("*/", i + 2, StringComparison.Ordinal);
+
+                    if (end < 0)
+                        return false;
+
+                    i = end + 1;
+                    rest.Append(' ');
+                    break;
+
+                default:
+                    rest.Append(c);
+                    break;
+            }
+        }
+
+        // Quotes and comments mean nothing inside an unquoted url(), so the scan above can't be
+        // relied on past one. Up to the first one it can, so none goes unnoticed.
+        return !CssUrl.IsMatch(DecodeCss(rest.ToString()));
     }
 
     /// <summary>

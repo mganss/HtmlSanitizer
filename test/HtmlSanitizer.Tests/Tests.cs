@@ -5908,6 +5908,51 @@ zqy1QY1kkPOuMvKWvvmFIwClI2393jVVcp91eda4+J+fIYDbfJa7RY5YcNrZhTuV//9k="">
 
         Assert.Equal(@"<p title=""a&nbsp;b&lt;c&gt;d&amp;e"">x</p>", sanitizer.Sanitize("<p title=\"a\u00a0b<c>d&e\">x</p>"));
     }
+
+    // A selector that can't be read is kept as text. An at-rule in it must not come back to life.
+    // see https://github.com/mganss/HtmlSanitizer/security/advisories/GHSA-w3r7-7585-6qg4
+    [Theory]
+    [InlineData("@<x;@import 'https://other.example/a.css';p{}")]
+    [InlineData("@ ;@import 'https://other.example/a.css';p{}")]
+    [InlineData("@;@import 'https://other.example/a.css';p{}")]
+    [InlineData("@\f;@import 'https://other.example/a.css';p{}")]
+    [InlineData("<;@import 'https://other.example/a.css';p{}")]
+    [InlineData("/*'*/@;/*'*/@import 'https://other.example/a.css';p{}")]
+    [InlineData("a:x(url(/*)@;@import 'https://other.example/a.css';*/ p{}")]
+    [InlineData("a:x(u\\72l(/*)@;@import 'https://other.example/a.css';*/ p{}")]
+    [InlineData("@<x;@media all{p{background:url(https://other.example/a.png)}}")]
+    [InlineData("@<x;@font-face{font-family:a;src:url(https://other.example/a.woff)}")]
+    public void SanitizeStyleSheetAtRuleInSelectorTest(string css)
+    {
+        foreach (var formatter in new IStyleFormatter[] { CssStyleFormatter.Instance, new MinifyStyleFormatter() })
+        {
+            var sanitizer = new HtmlSanitizer { StyleFormatter = formatter };
+            sanitizer.AllowedTags.Add("style");
+
+            var sanitized = sanitizer.Sanitize($"<style>{css}</style>");
+
+            Assert.DoesNotContain("@", sanitized);
+            Assert.DoesNotContain("other.example", sanitized);
+        }
+    }
+
+    // Selectors that AngleSharp.Css doesn't know, but browsers do, are kept, and so is anything
+    // that is escaped or in a string.
+    [Theory]
+    [InlineData("::-webkit-scrollbar-thumb:hover")]
+    [InlineData("input::-moz-focus-inner")]
+    [InlineData("::file-selector-button")]
+    [InlineData(".sm\\@x")]
+    [InlineData("[title=\"a@b;\"]")]
+    [InlineData("[title=\"a@b;\"]::-webkit-x")]
+    [InlineData("[style*=\"url(\"]")]
+    public void SanitizeStyleSheetSelectorKeptTest(string selector)
+    {
+        var sanitizer = new HtmlSanitizer();
+        sanitizer.AllowedTags.Add("style");
+
+        Assert.Equal($"<style>{selector} {{ top: 0 }}</style>", sanitizer.Sanitize($"<style>{selector}{{top:0}}</style>"));
+    }
 }
 
 /// <summary>
