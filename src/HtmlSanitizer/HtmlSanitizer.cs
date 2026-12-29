@@ -1432,7 +1432,7 @@ public class HtmlSanitizer : IHtmlSanitizer
         // model's; a declaration the parser drops outright is kept there as it was before.
         var complete = !normalized || styles.ToCss(StyleFormatter) == element.GetAttribute(StyleAttributeName);
 
-        SanitizeStyleDeclaration(element, styles, baseUrl, forceWrite: !complete);
+        SanitizeStyleDeclaration(element, styles, baseUrl, inline: true, forceWrite: !complete);
     }
 
     /// <summary>
@@ -1448,7 +1448,17 @@ public class HtmlSanitizer : IHtmlSanitizer
             || AllowCssCustomProperties && propertyName != null && propertyName.StartsWith("--");
     }
 
-    private void SanitizeStyleDeclaration(IElement element, ICssStyleDeclaration styles, string baseUrl, bool forceWrite = false)
+    /// <summary>
+    /// Sanitizes a declaration block.
+    /// </summary>
+    /// <param name="element">The element the block belongs to: the one with the style attribute, or
+    /// the style element whose style sheet the block is in.</param>
+    /// <param name="styles">The declaration block.</param>
+    /// <param name="baseUrl">The base URL relative URLs are resolved against.</param>
+    /// <param name="inline">Whether the block is the style attribute of <paramref name="element"/>,
+    /// rather than that of a rule in a style sheet.</param>
+    /// <param name="forceWrite">Whether to write the block back even if nothing in it changed.</param>
+    private void SanitizeStyleDeclaration(IElement element, ICssStyleDeclaration styles, string baseUrl, bool inline = false, bool forceWrite = false)
     {
         var pending = GetPendingShorthands(styles);
         var covered = pending.Count == 0 ? null
@@ -1571,10 +1581,11 @@ public class HtmlSanitizer : IHtmlSanitizer
 
         var cssText = string.Join("; ", declarations);
 
-        if (partial)
+        if (partial && inline)
         {
             // Assigning CssText would make the object model re-serialize the attribute, which
-            // expands the partial shorthand into longhands again.
+            // expands the partial shorthand into longhands again. A rule has nothing but its
+            // CssText to write to; the empty longhands it ends up with are ignored by browsers.
             element.SetAttribute(StyleAttributeName, cssText);
         }
         else

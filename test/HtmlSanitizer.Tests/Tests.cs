@@ -6014,6 +6014,79 @@ zqy1QY1kkPOuMvKWvvmFIwClI2393jVVcp91eda4+J+fIYDbfJa7RY5YcNrZhTuV//9k="">
 
         Assert.Equal($"<style>{expectedMinified}</style>", sanitizer.Sanitize($"<style>{css}</style>"));
     }
+
+    // A shorthand that leaves some of its longhands empty is written back in a way of its own, which
+    // has to reach the rule it is in rather than the style attribute of the style element.
+    // See https://github.com/mganss/HtmlSanitizer/security/advisories/GHSA-rjc3-73vv-78hx
+    [Theory]
+    [InlineData("p{@}")]
+    [InlineData("@media all{p{@}}")]
+    [InlineData("@keyframes k{from{@}}")]
+    [InlineData("@page{@}")]
+    [InlineData("p{&:hover{@}}")]
+    [InlineData("p{@;&:hover{left:0}}")]
+    [InlineData("p{&:hover{left:0}@}")]
+    [InlineData("p{@media all{@}}")]
+    public void SanitizeStyleSheetPartialShorthandTest(string css)
+    {
+        var shorthands = new[]
+        {
+            (Css: "font:12px Arial", Kept: "font-size: 12px"),
+            (Css: "border-image:none", Kept: "border-image: none"),
+            (Css: "border:var(--x);border-top-color:red", Kept: "border-top: rgba(255, 0, 0, 1)"),
+        };
+
+        foreach (var (shorthand, kept) in shorthands)
+        {
+            foreach (var type in new[] { "", " type=\"\"" })
+            {
+                var urls = new List<string>();
+                var sanitizer = new HtmlSanitizer();
+                sanitizer.AllowedTags.Add("style");
+                sanitizer.AllowedAttributes.Add("type");
+                sanitizer.AllowedAtRules.UnionWith([CssRuleType.Media, CssRuleType.Keyframes, CssRuleType.Keyframe, CssRuleType.Page]);
+                sanitizer.FilterUrl += (_, e) => { urls.Add(e.OriginalUrl); e.SanitizedUrl = null; };
+
+                // "@" stands for the declarations, unless it starts an at-rule
+                var declarations = $"{shorthand};zoom:3;content:'expression(1)';background-image:url(https://other.example/a)";
+                var sanitized = sanitizer.Sanitize($"<style{type}>{Regex.Replace(css, "@(?![a-z])", declarations)}</style>");
+
+                Assert.Equal("https://other.example/a", Assert.Single(urls));
+                Assert.DoesNotContain("other.example", sanitized);
+                Assert.DoesNotContain("zoom", sanitized);
+                Assert.DoesNotContain("expression", sanitized);
+                Assert.StartsWith($"<style{type}>", sanitized);
+                Assert.Contains(kept, sanitized);
+
+                if (css.Contains("left:0"))
+                    Assert.Contains("&:hover { left: 0 }", sanitized);
+            }
+        }
+    }
+
+    // The style attribute of the style element is not affected by the rules in the element, and each
+    // rule keeps its own declarations.
+    [Fact]
+    public void SanitizeStyleSheetPartialShorthandStyleAttributeTest()
+    {
+        var sanitizer = new HtmlSanitizer();
+        sanitizer.AllowedTags.Add("style");
+
+        Assert.Equal("<style style=\"font: 12px Arial\">p { border-image: none }\nb { border-image: none; top: 0 }</style>",
+            sanitizer.Sanitize("<style style=\"font: 12px Arial; zoom: 3\">p{border-image:none;zoom:3}b{border-image:none;top:0}</style>").Replace("\r\n", "\n"));
+    }
+
+    // A longhand that the shorthand accounts for is left out along with its URL.
+    [Fact]
+    public void SanitizeStyleSheetPartialShorthandCoveredLonghandTest()
+    {
+        var sanitizer = new HtmlSanitizer();
+        sanitizer.AllowedTags.Add("style");
+        sanitizer.FilterUrl += (_, e) => e.SanitizedUrl = null;
+
+        Assert.DoesNotContain("other.example",
+            sanitizer.Sanitize("<style>p{background:var(--x);background-image:url(https://other.example/a)}</style>"));
+    }
 }
 
 /// <summary>
