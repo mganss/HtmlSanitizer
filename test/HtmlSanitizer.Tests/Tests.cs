@@ -5953,6 +5953,67 @@ zqy1QY1kkPOuMvKWvvmFIwClI2393jVVcp91eda4+J+fIYDbfJa7RY5YcNrZhTuV//9k="">
 
         Assert.Equal($"<style>{selector} {{ top: 0 }}</style>", sanitizer.Sanitize($"<style>{selector}{{top:0}}</style>"));
     }
+
+    // Rules nested in a style rule are sanitized like any other.
+    [Theory]
+    [InlineData("p{&{top:0;foo:bar}}", "p { & { top: 0 } }")]
+    [InlineData("p{left:0;&:hover{top:0;foo:bar;& b{top:1px;foo:bar}}}", "p { left: 0; &:hover { top: 0; & b { top: 1px } } }")]
+    [InlineData("p{&:hover{top:0}left:0;foo:bar}", "p { &:hover { top: 0 } left: 0 }")]
+    [InlineData("p{&{background-image:url(javascript:alert(1))}}", "p { & { } }")]
+    [InlineData("p{left:0;@media all{top:0}}", "p { left: 0; }")]
+    [InlineData("p{left:0;@media all{&{top:0}}&:hover{top:0}}", "p { left: 0; &:hover { top: 0 } }")]
+    [InlineData("p{--x:image-set('https://other.example/a' 1x) b{top:0}}", "p { }")]
+    [InlineData("p{\\2d -x:image-set('https://other.example/a' 1x) b{top:0}}", "p { }")]
+    [InlineData("p{&{left:0;@supports (top:0){top:0}}}", "p { & { left: 0; } }")]
+    public void SanitizeStyleSheetNestedRulesTest(string css, string expected)
+    {
+        var sanitizer = new HtmlSanitizer();
+        sanitizer.AllowedTags.Add("style");
+
+        Assert.Equal($"<style>{expected}</style>", sanitizer.Sanitize($"<style>{css}</style>"));
+    }
+
+    [Theory]
+    [InlineData("p{&{background-image:url(https://other.example/a)}}")]
+    [InlineData("p{&{}background-image:url(https://other.example/a)}")]
+    [InlineData("p{@media all{background-image:url(https://other.example/a)}}")]
+    [InlineData("p{@media all{&{background-image:url(https://other.example/a)}}}")]
+    [InlineData("@media all{p{&{background-image:url(https://other.example/a)}}}")]
+    public void SanitizeStyleSheetNestedRulesFilterUrlTest(string css)
+    {
+        var urls = new List<string>();
+        var sanitizer = new HtmlSanitizer();
+        sanitizer.AllowedTags.Add("style");
+        sanitizer.AllowedAtRules.Add(CssRuleType.Media);
+        sanitizer.FilterUrl += (_, e) => { urls.Add(e.OriginalUrl); e.SanitizedUrl = null; };
+
+        var sanitized = sanitizer.Sanitize($"<style>{css}</style>");
+
+        Assert.Equal("https://other.example/a", Assert.Single(urls));
+        Assert.DoesNotContain("other.example", sanitized);
+    }
+
+    // FilterCssRule is asked about nested rules, too. That includes declarations that follow a
+    // nested rule, which are a rule of their own that AngleSharp.Css writes in its own way. The stray
+    // semicolons it writes where a rule is left out are harmless.
+    [Theory]
+    [InlineData("p{left:0;&:hover{top:9px}& b{top:0}}", "p { left: 0; & b { top: 0 } }", "p{left:0;& b{top:0}}")]
+    [InlineData("p{left:0;&:hover{top:0}top:9px}", "p { left: 0; &:hover { top: 0 } }", "p{left:0;&:hover{top:0}}")]
+    [InlineData("p{left:0;@media all{top:9px;& b{top:0}}}", "p { left: 0; @media all {; & b { top: 0 } } }", "p{left:0;@media all{& b{top:0}}}")]
+    [InlineData("p{left:0;&:hover{top:9px}}", "p { left: 0; }", "p{left:0}")]
+    public void SanitizeStyleSheetNestedRulesFilterCssRuleTest(string css, string expected, string expectedMinified)
+    {
+        var sanitizer = new HtmlSanitizer();
+        sanitizer.AllowedTags.Add("style");
+        sanitizer.AllowedAtRules.Add(CssRuleType.Media);
+        sanitizer.FilterCssRule += (_, e) => e.Cancel = e.CssRule is ICssStyleRule r && r.Style.GetPropertyValue("top") == "9px";
+
+        Assert.Equal($"<style>{expected}</style>", sanitizer.Sanitize($"<style>{css}</style>"));
+
+        sanitizer.StyleFormatter = new MinifyStyleFormatter();
+
+        Assert.Equal($"<style>{expectedMinified}</style>", sanitizer.Sanitize($"<style>{css}</style>"));
+    }
 }
 
 /// <summary>

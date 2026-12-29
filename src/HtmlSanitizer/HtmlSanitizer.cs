@@ -1087,7 +1087,7 @@ public class HtmlSanitizer : IHtmlSanitizer
     /// <param name="styleTag">The style element the rules belong to.</param>
     /// <param name="baseUrl">The base URL.</param>
     /// <param name="replacements">The rules to be written differently: <c>null</c> to leave a rule out,
-    /// or a <see cref="FilteredGroupingRule"/> for a grouping rule some of whose rules are left out.
+    /// or a <see cref="FilteredGroupingRule"/> or <see cref="FilteredStyleRule"/> for a rule some of whose rules are left out.
     /// Created on the first replacement.</param>
     /// <returns>The rules to be written in place of the list, if any rule of it is replaced; otherwise, <c>null</c>.</returns>
     private List<ICssRule>? SanitizeRuleList(ICssRuleList rules, IElement styleTag, string baseUrl,
@@ -1108,10 +1108,15 @@ public class HtmlSanitizer : IHtmlSanitizer
                 replacement = null;
                 replacements ??= new Dictionary<ICssRule, ICssRule?>(ReferenceComparer<ICssRule>.Instance);
                 replacements[rule] = null;
+
+                // Declarations that follow a nested rule are a rule of their own, which AngleSharp.Css
+                // writes without asking the formatter, so leaving it out takes emptying it.
+                if (rule is ICssStyleRule { Parent: not null } nestedRule)
+                    nestedRule.Style.CssText = string.Empty;
             }
             else if (replacements != null && replacements.TryGetValue(rule, out var filtered))
             {
-                // a grouping rule some of whose rules were left out
+                // a grouping or style rule some of whose rules were left out
                 replacement = filtered;
             }
 
@@ -1142,6 +1147,13 @@ public class HtmlSanitizer : IHtmlSanitizer
                 return false;
 
             SanitizeStyleDeclaration(styleTag, styleRule.Style, baseUrl);
+
+            // CSS nesting: a style rule can hold further style rules and at-rules.
+            var kept = SanitizeRuleList(styleRule.Rules, styleTag, baseUrl, ref replacements);
+
+            // SanitizeRuleList creates the replacements when it returns a list
+            if (kept != null)
+                replacements![rule] = new FilteredStyleRule(styleRule, kept, replacements);
         }
         else
         {
@@ -1248,7 +1260,11 @@ public class HtmlSanitizer : IHtmlSanitizer
 
         // Quotes and comments mean nothing inside an unquoted url(), so the scan above can't be
         // relied on past one. Up to the first one it can, so none goes unnoticed.
-        return !CssUrl.IsMatch(DecodeCss(rest.ToString()));
+        var decoded = DecodeCss(rest.ToString());
+
+        // In a style rule, browsers read "--x: y {}" as the declaration of a custom property.
+        return !CssUrl.IsMatch(decoded)
+            && !decoded.TrimStart().StartsWith("--", StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -2078,8 +2094,8 @@ public class HtmlSanitizer : IHtmlSanitizer
 
     /// <summary>
     /// Writes CSS through another formatter, leaving out the rules that are sanitized away and
-    /// writing a <see cref="FilteredGroupingRule"/> in place of a grouping rule some of whose rules
-    /// are, so that a style sheet need not be changed rule by rule (see <see cref="SanitizeStyleSheet"/>).
+    /// writing a <see cref="FilteredGroupingRule"/> or <see cref="FilteredStyleRule"/> in place of a
+    /// rule some of whose rules are, so that a style sheet need not be changed rule by rule (see <see cref="SanitizeStyleSheet"/>).
     /// </summary>
     private sealed class CssRuleReplacementFormatter(IStyleFormatter inner, Dictionary<ICssRule, ICssRule?> replacements) : IStyleFormatter
     {
@@ -2144,6 +2160,34 @@ public class HtmlSanitizer : IHtmlSanitizer
         public void Add(string rule) => throw new NotSupportedException();
         public void Remove(string key) => throw new NotSupportedException();
         public ICssKeyframeRule Find(string key) => throw new NotSupportedException();
+    }
+
+    /// <summary>
+    /// Stands in for a style rule some of whose nested rules are left out, like
+    /// <see cref="FilteredGroupingRule"/> does for a grouping rule.
+    /// </summary>
+    private sealed class FilteredStyleRule(ICssStyleRule rule, List<ICssRule> rules, Dictionary<ICssRule, ICssRule?> replacements)
+        : ICssStyleRule
+    {
+        private readonly CssRuleSnapshot _rules = new(rules);
+
+        public CssRuleType Type => rule.Type;
+        public string CssText { get => this.ToCss(); set => throw new NotSupportedException(); }
+        public ICssRule Parent => rule.Parent;
+        public ICssStyleSheet Owner => rule.Owner;
+        public string SelectorText { get => rule.SelectorText; set => throw new NotSupportedException(); }
+        public ICssStyleDeclaration Style => rule.Style;
+        public ISelector Selector => rule.Selector;
+        public ICssRuleList Rules => _rules;
+
+        public void ToCss(TextWriter writer, IStyleFormatter formatter) =>
+            rule.ToCss(writer, new CssRuleReplacementFormatter(formatter, replacements));
+
+        public bool TryMatch(IElement element, IElement? scope, out Priority specificity) =>
+            rule.TryMatch(element, scope, out specificity);
+
+        public void SetParent(ICssRule parent) => throw new NotSupportedException();
+        public void SetOwner(ICssStyleSheet sheet) => throw new NotSupportedException();
     }
 
     /// <summary>
