@@ -5737,8 +5737,8 @@ zqy1QY1kkPOuMvKWvvmFIwClI2393jVVcp91eda4+J+fIYDbfJa7RY5YcNrZhTuV//9k="">
     [InlineData(@"background: var(--a, image-set(""https://www.example.com/b\"".png"" 1x))",
         @"background: var(--a, image-set(&quot;https://www.example.com/b\&quot;.png&quot; 1x))")]
     // Escaped quotes and parentheses outside strings start neither a string nor a function.
-    [InlineData(@"background: var(--a, image-set(""https://www.example.com/b.png"" 1x)) \""image""",
-        @"background: var(--a, image-set(&quot;https://www.example.com/b.png&quot; 1x)) \&quot;image&quot;")]
+    [InlineData(@"background: var(--a, image-set(""https://www.example.com/b.png"" 1x)) \""image",
+        @"background: var(--a, image-set(&quot;https://www.example.com/b.png&quot; 1x)) \&quot;image")]
     [InlineData(@"background: var(--a, src(""https://www.example.com/b.png"")) image\(x",
         @"background: var(--a, src(&quot;https://www.example.com/b.png&quot;)) image\(x")]
     [InlineData(@"background: var(--a, url( https://www.example.com/c.png) image-set(""https://www.example.com/b.png"" 1x))",
@@ -6086,6 +6086,120 @@ zqy1QY1kkPOuMvKWvvmFIwClI2393jVVcp91eda4+J+fIYDbfJa7RY5YcNrZhTuV//9k="">
 
         Assert.DoesNotContain("other.example",
             sanitizer.Sanitize("<style>p{background:var(--x);background-image:url(https://other.example/a)}</style>"));
+    }
+
+    // Identifiers are written with their escapes resolved, so what is a name in the input can be
+    // a declaration, a rule or the start of a string in the output.
+    [Theory]
+    [InlineData(@"font-family:a\3b zoom\3a 3")]
+    [InlineData(@"animation-name:a\3b zoom\3a 3")]
+    [InlineData(@"list-style-type:a\3b zoom\3a 3")]
+    [InlineData(@"counter-reset:a\3b zoom\3a 3")]
+    [InlineData(@"counter-increment:a\3b zoom\3a 3")]
+    [InlineData(@"grid-area:a\3b zoom\3a 3")]
+    [InlineData(@"content:counter(a\29\3b zoom\3a 3)")]
+    [InlineData(@"animation:a\3b zoom\3a 3 1s")]
+    [InlineData(@"font:12px a\3b zoom\3a 3")]
+    [InlineData(@"animation-name:\7d b\7b zoom\3a 3")]
+    [InlineData(@"animation-name:\27 a;quotes:""';zoom:3;x:'"" ""b""")]
+    [InlineData(@"animation-name:\22 a;quotes:'\"";zoom:3;x:' 'b'")]
+    [InlineData(@"animation-name:\27 a;quotes:""';background-image:url(https://other.example/a);x:'"" ""b""")]
+    [InlineData(@"animation-name:\27 a;quotes:""';background-image:image-set('https://other.example/a' 1x);x:'"" ""b""")]
+    [InlineData(@"animation-name:a\2f\2a;quotes:""*/;zoom:3;x:"" ""b""")]
+    [InlineData(@"animation-name:url\28;quotes:"");zoom:3;x:"" ""b""")]
+    [InlineData(@"animation-name:u\280l\28\2f\2a\29;quotes:""*/);zoom:3;x:"" ""b""")]
+    [InlineData(@"animation-name:a\5c;quotes:""b"" ""c""")]
+    // resolved a second time when the declarations are written and read again
+    [InlineData(@"font-family:a\5c 3b zoom\5c 3a 3")]
+    [InlineData(@"font-family:a\5c 5c 3b zoom\5c 5c 3a 3")]
+    [InlineData(@"font-family:a\5c 3b background\5c 3a url\5c 28 https\5c 3a //other.example/a\5c 29")]
+    public void SanitizeStyleEscapedIdentifierTest(string declarations)
+    {
+        // "font: 12px Arial" leaves longhands empty, which has the style attribute written in a way
+        // of its own; the disallowed property has the declarations written and read again.
+        foreach (var other in new[] { "", "font:12px Arial;", "foo:bar;", "font:12px Arial;foo:bar;" })
+        {
+            foreach (var format in new[] { "<p style=\"{0}\">x</p>", "<style>p{{{0}}}</style>", "<style>@page{{{0}}}</style>", "<style>p{{&:hover{{{0}}}}}</style>" })
+            {
+                foreach (var css in new[] { other + declarations, declarations + ";" + other })
+                {
+                    var urls = new List<string>();
+                    var sanitizer = new HtmlSanitizer();
+                    sanitizer.AllowedTags.Add("style");
+                    sanitizer.AllowedAtRules.Add(CssRuleType.Page);
+                    sanitizer.FilterUrl += (_, e) => e.SanitizedUrl = null;
+
+                    var html = string.Format(format, format.StartsWith("<p") ? css.Replace("\"", "&quot;") : css);
+                    var sanitized = sanitizer.Sanitize(html);
+
+                    // Strings aren't affected, so only what is outside of them counts.
+                    var outside = Regex.Replace(sanitized.Replace("<p style=\"", "<p style=").Replace("&quot;", "\""), @"""(?:[^""\\]|\\.)*""", "\"\"");
+
+                    Assert.DoesNotContain("zoom", outside);
+                    Assert.DoesNotContain("other.example", outside);
+                    Assert.DoesNotContain("'", outside);
+                    Assert.DoesNotContain("\\", outside);
+                    Assert.DoesNotContain("/*", outside);
+                }
+            }
+        }
+    }
+
+    // The same goes for names in the prelude of an at-rule. @namespace is allowed by default.
+    [Theory]
+    [InlineData(@"@namespace a\3b p\7b zoom\3a 3\7d  'x';")]
+    [InlineData(@"@namespace \3b \40 import\20 \27 zoom\27\3b  'x';")]
+    [InlineData(@"@import 'x' a\3b p\7b zoom\3a 3\7d ;")]
+    [InlineData(@"@keyframes a\7b\7d p\7b zoom\3a 3{from{top:0}}")]
+    [InlineData(@"@keyframes \27 a{from{top:0}}")]
+    [InlineData(@"@media a\3b p\7b zoom\3a 3\7d b{p{top:0}}")]
+    [InlineData(@"@media (min-width:a\29\3b p\7b zoom\3a 3\7d ){p{top:0}}")]
+    [InlineData(@"@container a\7b\7d p\7b zoom\3a 3 (width>0){p{top:0}}")]
+    [InlineData(@"@font-face{font-family:a\3b zoom\3a 3}")]
+    [InlineData(@"p{@media a\7b zoom\3a 3\7d b{top:0}}")]
+    public void SanitizeStyleSheetEscapedPreludeTest(string css)
+    {
+        var sanitizer = new HtmlSanitizer();
+        sanitizer.AllowedTags.Add("style");
+        sanitizer.AllowedAtRules.UnionWith((CssRuleType[])Enum.GetValues(typeof(CssRuleType)));
+
+        var sanitized = sanitizer.Sanitize($"<style>{css}</style>");
+
+        Assert.DoesNotContain("zoom", sanitized);
+        Assert.DoesNotContain("'", sanitized);
+        Assert.Contains(sanitized, new[] { "<style></style>", "<style>p { }</style>" });
+    }
+
+    // Everything that ends where it should is kept.
+    [Theory]
+    [InlineData("font-family: \"a;b\", 'c}d'", "font-family: \"a;b\", \"c}d\"")]
+    [InlineData("content: \"a\\\"b\\\\\"", "content: \"a\\\"b\\\\\"")]
+    [InlineData("background-image: url(a\\;b\\).png)", "background-image: url(\"a;b).png\")")]
+    [InlineData("background-image: url(\"a'b.png\")", "background-image: url(\"a'b.png\")")]
+    [InlineData("grid-template-columns: [a b] 1fr", "grid-template-columns: [a b] 1fr")]
+    [InlineData("width: var(--a\\:b)", "width: var(--a\\:b)")]
+    [InlineData("width: var(--a, calc(1px + (2px)))", "width: var(--a, calc(1px + (2px)))")]
+    [InlineData("font-family: \\61 b", "font-family: ab")]
+    public void SanitizeStyleSheetSelfContainedValueTest(string declaration, string expected)
+    {
+        var sanitizer = new HtmlSanitizer();
+        sanitizer.AllowedTags.Add("style");
+
+        Assert.Equal($"<style>p {{ {expected} }}</style>", sanitizer.Sanitize($"<style>p{{{declaration}}}</style>"));
+    }
+
+    [Theory]
+    [InlineData("@namespace svg url(http://www.w3.org/2000/svg);", "@namespace svg url(\"http://www.w3.org/2000/svg\");")]
+    [InlineData("@media screen and (min-width:1px){p{top:0}}", "@media screen and (min-width: 1px) { p { top: 0 } }")]
+    [InlineData("@keyframes a{from{top:0}}", "@keyframes a { 0% { top: 0 } }")]
+    [InlineData("@import url(https://www.example.com/a.css) screen;", "@import url(\"https://www.example.com/a.css\") screen;")]
+    public void SanitizeStyleSheetSelfContainedPreludeTest(string css, string expected)
+    {
+        var sanitizer = new HtmlSanitizer();
+        sanitizer.AllowedTags.Add("style");
+        sanitizer.AllowedAtRules.UnionWith((CssRuleType[])Enum.GetValues(typeof(CssRuleType)));
+
+        Assert.Equal($"<style>{expected}</style>", sanitizer.Sanitize($"<style>{css}</style>"));
     }
 }
 

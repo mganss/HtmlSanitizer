@@ -72,6 +72,7 @@ public class HtmlSanitizer : IHtmlSanitizer
     // Only detects that there is a url(); where its URL ends is up to ReadCssUrlFunction. The
     // whitespace run is atomic so the pattern can't backtrack into it (see 7fb4f86).
     private static readonly Regex CssUrl = new(@"[Uu][Rr\u0280][Ll\u029F](?>\s*)\(", RegexOptions.Compiled);
+    private static readonly Regex CssStringLiteral = new(@"""(?>(?:[^""\\]|\\.)*)""|'(?>(?:[^'\\]|\\.)*)'", RegexOptions.Compiled | RegexOptions.Singleline);
     private static readonly Regex WhitespaceRegex = new(@"\s+", RegexOptions.Compiled);
     private static readonly CssParserOptions cssParserOptions = new()
     {
@@ -1157,6 +1158,9 @@ public class HtmlSanitizer : IHtmlSanitizer
         }
         else
         {
+            if (!HasSelfContainedPrelude(rule))
+                return false;
+
             if (rule is ICssGroupingRule or ICssKeyframesRule)
             {
                 var childRules = rule is ICssGroupingRule groupingRule ? groupingRule.Rules : ((ICssKeyframesRule)rule).Rules;
@@ -1268,6 +1272,138 @@ public class HtmlSanitizer : IHtmlSanitizer
     }
 
     /// <summary>
+    /// Determines whether what is written in front of the block of an at-rule, or in place of one,
+    /// is sure to end where it should (see <see cref="IsSelfContainedCss"/>).
+    /// </summary>
+    private static bool HasSelfContainedPrelude(ICssRule rule)
+    {
+        var formatter = new CssPreludeFormatter();
+        rule.ToCss(TextWriter.Null, formatter);
+
+        return formatter.Preludes.TrueForAll(IsSelfContainedCss);
+    }
+
+    /// <summary>
+    /// Determines whether a declaration's value can be written as it is.
+    /// </summary>
+    /// <remarks>
+    /// Identifiers are written with their escapes resolved, so <c>a\3b zoom\3a 3</c>, a single
+    /// name, becomes <c>a;zoom:3</c>, which is a declaration of its own. An escaped backslash does
+    /// the same one step later: <c>a\5c 3b</c> becomes <c>a\3b</c>, and that <c>a;</c> once the
+    /// declarations are written and read again, so a value with an escape has to read back unchanged.
+    /// </remarks>
+    /// <param name="property">The declaration.</param>
+    /// <param name="value">The value as it is written.</param>
+    /// <returns><c>true</c> if the value can be written; otherwise, <c>false</c>.</returns>
+    private static bool IsSelfContainedValue(string property, string value)
+    {
+        if (!IsSelfContainedCss(value))
+            return false;
+
+        // Strings are written with their escapes, so these are not affected.
+        if (value.IndexOf('\\') < 0 || CssStringLiteral.Replace(value, string.Empty).IndexOf('\\') < 0)
+            return true;
+
+        return new CssParser(cssParserOptions).ParseDeclaration($"{property}: {value}")?.GetPropertyValue(property) == value;
+    }
+
+    /// <summary>
+    /// Determines whether a part of a style sheet, a declaration's value or the prelude of an
+    /// at-rule, is sure to end where it should for a browser, neither before nor after: outside of
+    /// parentheses and brackets it has no semicolon or brace, and every string, comment,
+    /// <c>url()</c>, parenthesis and bracket in it is closed.
+    /// </summary>
+    /// <param name="css">The text as it is written.</param>
+    /// <returns><c>true</c> if the text is self-contained; otherwise, <c>false</c>.</returns>
+    private static bool IsSelfContainedCss(string? css)
+    {
+        if (css == null)
+            return true;
+
+        var closers = new Stack<char>();
+
+        // The text so far with its escapes resolved, to recognize url() by
+        var decoded = new StringBuilder(css.Length);
+
+        for (var i = 0; i < css.Length;)
+        {
+            var c = css[i];
+
+            if (c == '\\')
+            {
+                if (i + 1 >= css.Length)
+                    return false;
+
+                i = AppendCssEscape(css, i, decoded);
+                continue;
+            }
+
+            i++;
+
+            switch (c)
+            {
+                case '"' or '\'':
+                    while (i < css.Length && css[i] != c)
+                    {
+                        if (IsCssNewline(css[i]))
+                            return false;
+
+                        i += css[i] == '\\' ? 2 : 1;
+                    }
+
+                    if (i++ >= css.Length)
+                        return false;
+
+                    break;
+
+                case '/' when i < css.Length && css[i] == '*':
+                    var end = css.IndexOf("*/", i + 1, StringComparison.Ordinal);
+
+                    if (end < 0)
+                        return false;
+
+                    i = end + 2;
+                    // Keeps "ur/**/l(" from being taken for url()
+                    decoded.Append(' ');
+                    continue;
+
+                case '(' when IsUnquotedCssUrl(decoded, css, i - 1, lookalikes: false):
+                    while (i < css.Length && css[i] != ')')
+                        i += css[i] == '\\' ? 2 : 1;
+
+                    if (i++ >= css.Length)
+                        return false;
+
+                    break;
+
+                case '(':
+                    closers.Push(')');
+                    break;
+
+                case '[':
+                    closers.Push(']');
+                    break;
+
+                case '{' when closers.Count > 0:
+                    closers.Push('}');
+                    break;
+
+                case ')' or ']' or '}' when closers.Count > 0 && closers.Peek() == c:
+                    closers.Pop();
+                    break;
+
+                case ')' or ']' or '{' or '}':
+                case ';' when closers.Count == 0:
+                    return false;
+            }
+
+            decoded.Append(c);
+        }
+
+        return closers.Count == 0;
+    }
+
+    /// <summary>
     /// Sanitizes the declarations of an <c>@font-face</c> rule.
     /// </summary>
     /// <remarks>
@@ -1292,7 +1428,7 @@ public class HtmlSanitizer : IHtmlSanitizer
         // Materialized because the declarations are updated while going through them.
         foreach (var property in ((IEnumerable<ICssProperty>)fontFaceRule).ToList())
         {
-            if (!IsAllowedCssProperty(DecodeCss(property.Name)))
+            if (!IsAllowedCssProperty(DecodeCss(property.Name)) || !IsSelfContainedCss(property.Value))
                 return false;
 
             var value = DecodeCss(property.Value);
@@ -1486,6 +1622,9 @@ public class HtmlSanitizer : IHtmlSanitizer
 
             if (sanitized == null)
                 return (property, reason, null, null);
+
+            if (!IsSelfContainedValue(rawName, rawValue) || !IsSelfContainedCss(sanitized))
+                return (property, RemoveReason.NotAllowedValue, null, null);
 
             if (sanitized != val)
             {
@@ -2143,6 +2282,29 @@ public class HtmlSanitizer : IHtmlSanitizer
     }
 
     /// <summary>
+    /// Writes nothing, but keeps the preludes of the rules it is given. A rule's contents are not
+    /// looked at, so only the rule itself counts.
+    /// </summary>
+    private sealed class CssPreludeFormatter : IStyleFormatter
+    {
+        public List<string> Preludes { get; } = [];
+
+        public string Sheet(IEnumerable<IStyleFormattable> rules) => string.Empty;
+        public string BlockRules(IEnumerable<IStyleFormattable> rules) => string.Empty;
+        public string Declaration(string name, string value, bool important) => string.Empty;
+        public string BlockDeclarations(IEnumerable<IStyleFormattable> declarations) => string.Empty;
+        public string Comment(string data) => string.Empty;
+
+        public string Rule(string name, string value)
+        {
+            Preludes.Add(value);
+            return string.Empty;
+        }
+
+        public string Rule(string name, string prelude, string rules) => Rule(name, prelude);
+    }
+
+    /// <summary>
     /// Stands in for a grouping rule (e.g. <c>@media</c>) or a <c>@keyframes</c> rule some of whose
     /// rules are left out when the style sheet is written. It exposes the rules that are kept, so a
     /// formatter that looks at them (e.g. to leave out empty rules) sees the rules that are written,
@@ -2401,14 +2563,21 @@ public class HtmlSanitizer : IHtmlSanitizer
     /// Determines whether the parenthesis at <paramref name="i"/> opens an unquoted <c>url()</c>
     /// token, whose contents are taken literally rather than tokenized.
     /// </summary>
-    private static bool IsUnquotedCssUrl(StringBuilder decoded, string css, int i)
+    /// <param name="decoded">The text in front of the parenthesis, with its escapes resolved.</param>
+    /// <param name="css">The CSS.</param>
+    /// <param name="i">The index of the parenthesis.</param>
+    /// <param name="lookalikes">Whether to accept the lookalike characters <see cref="CssUrl"/>
+    /// does, which browsers don't.</param>
+    private static bool IsUnquotedCssUrl(StringBuilder decoded, string css, int i, bool lookalikes = true)
     {
         var n = decoded.Length;
 
         if (n < 3 || (n > 3 && IsCssIdentChar(decoded[n - 4])))
             return false;
 
-        if (!IsCssUrlFunctionName(decoded.ToString(n - 3, 3)))
+        var name = decoded.ToString(n - 3, 3);
+
+        if (!(lookalikes ? IsCssUrlFunctionName(name) : name.Equals("url", StringComparison.OrdinalIgnoreCase)))
             return false;
 
         var j = i + 1;
